@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BBF Basketball Hub | Профессиональная аналитика БФБ</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <!-- Chart.js для мгновенных интерактивных графиков -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+
+  <!-- НАВБАР -->
+  <nav class="navbar">
+    <a href="#" class="brand" onclick="switchTab('home')">
+      <span class="brand-icon">🏀</span>
+      <span>BBF<span class="brand-highlight">HUB</span></span>
+    </a>
+
+    <div class="nav-links">
+      <button class="nav-tab active" data-tab="home">🏠 Главная</button>
+      <button class="nav-tab" data-tab="calendar">📅 Календарь</button>
+      <button class="nav-tab" data-tab="match">🏀 Матч</button>
+      <button class="nav-tab" data-tab="team">👥 Команда</button>
+      <button class="nav-tab" data-tab="tournament">📊 Турнир</button>
+      <button class="nav-tab" data-tab="about">ℹ️ О сервисе</button>
+    </div>
+
+    <div class="navbar-actions">
+      <span class="badge-live-pulse" title="Система отслеживает LIVE матчи">
+        <span class="pulse-dot"></span> LIVE БОТ
+      </span>
+    </div>
+  </nav>
+
+  <!-- ОСНОВНОЙ КОНТЕНТ -->
+  <main class="main-wrapper">
+
+    <!-- 1. ТАБ: ГЛАВНАЯ (АКТИВНЫЕ ТУРНИРЫ + БЫСТРЫЕ МАТЧИ) -->
+    <section id="tab-home" class="tab-pane active">
+      <div class="section-header">
+        <div>
+          <h1 class="section-title">🏀 Активные соревнования БФБ</h1>
+          <p class="section-subtitle">Автоматическое обнаружение играющихся турниров, LIVE матчи и быстрый переход в один клик</p>
+        </div>
+        <div class="input-group">
+          <label class="toggle-container" title="Фоновое обновление счетов каждые 30 секунд">
+            <input type="checkbox" id="auto-refresh-toggle">
+            <span>🔴 Автообновление (30 сек)</span>
+          </label>
+          <button id="btn-home-refresh" class="btn btn-outline-orange btn-sm">🔄 Обновить</button>
+        </div>
+      </div>
+
+      <!-- Фильтры окна поиска -->
+      <div class="card" style="margin-bottom: 1.5rem;">
+        <div style="display: flex; gap: 1.5rem; align-items: center; flex-wrap: wrap;">
+          <div style="flex: 1; min-width: 220px;">
+            <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.3rem;">
+              Матчи за прошедшие дни:
+            </label>
+            <input type="range" id="home-days-back" min="1" max="30" value="7" style="width: 100%; accent-color: var(--accent-orange);" oninput="this.nextElementSibling.innerText = this.value + ' дн.'">
+            <span style="font-size: 0.8rem; color: var(--text-dim);">7 дн.</span>
+          </div>
+          <div style="flex: 1; min-width: 220px;">
+            <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.3rem;">
+              Предстоящие матчи вперёд:
+            </label>
+            <input type="range" id="home-days-fwd" min="1" max="30" value="7" style="width: 100%; accent-color: var(--accent-orange);" oninput="this.nextElementSibling.innerText = this.value + ' дн.'">
+            <span style="font-size: 0.8rem; color: var(--text-dim);">7 дн.</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Список активных карточек -->
+      <div id="active-comps-list"></div>
+    </section>
+
+
+    <!-- 2. ТАБ: КАЛЕНДАРЬ -->
+    <section id="tab-calendar" class="tab-pane">
+      <div class="section-header">
+        <div>
+          <h1 class="section-title">📅 Календарь и результаты</h1>
+          <p class="section-subtitle">Поиск матчей по ID турнира или этапа с фильтрацией</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="input-group">
+          <input type="text" id="cal-comp-id" class="form-control" placeholder="ID этапа турнира (напр. 56310, 50758)" style="width: 260px;">
+          <input type="number" id="cal-days-back" class="form-control" value="14" min="1" max="90" style="width: 110px;" title="Дней назад">
+          <input type="number" id="cal-days-fwd" class="form-control" value="14" min="0" max="90" style="width: 110px;" title="Дней вперёд">
+          <button id="btn-calendar-search" class="btn btn-primary">🔍 Найти матчи</button>
+        </div>
+      </div>
+
+      <div id="calendar-results"></div>
+    </section>
+
+
+    <!-- 3. ТАБ: МАТЧ -->
+    <section id="tab-match" class="tab-pane">
+      <div class="section-header">
+        <div>
+          <h1 class="section-title">🏀 Разбор матча</h1>
+          <p class="section-subtitle">Полный протокол, графики Lead Tracker, статистика игроков, фолы и Play-by-Play</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="input-group">
+          <input type="text" id="match-game-id" class="form-control" placeholder="ID матча (напр. 1016417, 1093990)" style="width: 280px;">
+          <button id="btn-match-parse" class="btn btn-primary">▶ Парсить матч</button>
+        </div>
+      </div>
+
+      <div id="match-details-container">
+        <div class="card" style="text-align: center; color: var(--text-dim); padding: 3rem;">
+          Введите ID матча или выберите матч на вкладке «Главная» / «Календарь»
+        </div>
+      </div>
+    </section>
+
+
+    <!-- 4. ТАБ: КОМАНДА -->
+    <section id="tab-team" class="tab-pane">
+      <div class="section-header">
+        <div>
+          <h1 class="section-title">👥 Профиль команды</h1>
+          <p class="section-subtitle">Заявочный ростер, тренерский штаб и сезонная статистика (с автоподтягиванием прошлого года)</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="input-group">
+          <input type="text" id="team-id-input" class="form-control" placeholder="ID команды (напр. 25724 - Гродно-93, 25722 - Борисфен)" style="width: 320px;">
+          <input type="number" id="team-min-games" class="form-control" value="5" min="0" max="25" style="width: 130px;" title="Мин. игр чтобы не тянуть прошлый сезон">
+          <button id="btn-team-parse" class="btn btn-primary">👥 Парсить команду</button>
+        </div>
+      </div>
+
+      <div id="team-results-container">
+        <div class="card" style="text-align: center; color: var(--text-dim); padding: 3rem;">
+          Введите ID команды для получения состава и статистики
+        </div>
+      </div>
+    </section>
+
+
+    <!-- 5. ТАБ: ТУРНИР -->
+    <section id="tab-tournament" class="tab-pane">
+      <div class="section-header">
+        <div>
+          <h1 class="section-title">📊 Турнирная таблица и Шахматка</h1>
+          <p class="section-subtitle">Автоматический расчёт Standings и CrossTable по ID сезона или этапа</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="input-group">
+          <input type="text" id="tour-root-id" class="form-control" placeholder="ID сезона (напр. 56293, 50788)" style="width: 280px;">
+          <button id="btn-tour-find-stages" class="btn btn-secondary">🔍 Найти этапы</button>
+        </div>
+
+        <div id="tour-stages-list"></div>
+
+        <div id="tour-calc-block" style="display: none; margin-top: 1rem;">
+          <button id="btn-tour-calculate" class="btn btn-primary">▶ Рассчитать таблицу и шахматку</button>
+        </div>
+      </div>
+
+      <div id="tournament-results-container"></div>
+    </section>
+
+
+    <!-- 6. ТАБ: О СЕРВИСЕ -->
+    <section id="tab-about" class="tab-pane">
+      <div class="section-header">
+        <div>
+          <h1 class="section-title">ℹ️ О сервисе BBF Hub</h1>
+          <p class="section-subtitle">Профессиональный шлюз к данным белорусского баскетбола</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-bottom: 0.75rem;">⚡ Почему новый веб-интерфейс?</h3>
+        <p style="color: var(--text-muted); margin-bottom: 1rem;">
+          Мы полностью переписали и перерисовали приложение, отказавшись от монолитного Streamlit в пользу чистого высокопроизводительного <b>FastAPI</b> и адаптивного SPA-клиента.
+        </p>
+        <ul style="color: var(--text-muted); margin-left: 1.5rem; line-height: 1.8;">
+          <li><b>0 задержек и тормозов</b> — запросы выполняются асинхронно, страницы переключаются мгновенно без полной перезагрузки DOM.</li>
+          <li><b>Умное автообновление</b> — LIVE-матчи обновляются в фоне без сброса активной вкладки и без дёргания скролла.</li>
+          <li><b>Интерактивные графики</b> — Chart.js вместо тяжёлых статических PNG (плавные кривые с подсказками при наведении).</li>
+          <li><b>Готовность к Render</b> — контейнеризация через Dockerfile и конфигурация <code>render.yaml</code> в один клик.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-bottom: 0.75rem;">📡 Источник данных</h3>
+        <p style="color: var(--text-muted); font-size: 0.9rem;">
+          Данные извлекаются из официальной системы <code>org.infobasket.su</code> (Белорусская федерация баскетбола / РФБ). Все протоколы, фолы и события play-by-play реконструируются в реальном времени.
+        </p>
+      </div>
+    </section>
+
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
