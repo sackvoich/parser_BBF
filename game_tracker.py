@@ -1,4 +1,3 @@
-import requests
 import matplotlib
 matplotlib.use('Agg')  # Неинтерактивный бэкенд для работы без GUI
 import matplotlib.pyplot as plt
@@ -7,139 +6,15 @@ import sys
 import os
 from typing import Optional, Tuple
 
-# Глобальные заголовки для всех запросов
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer': 'https://belarus.russiabasket.ru/'
-}
-
-
-def get_event_abs_time(period: int, time_ds: int) -> float:
-    """Превращает децисекунды периода в сквозные минуты матча"""
-    if period <= 4:
-        # Регулярный чемпионат: 4 четверти по 10 минут
-        return (period - 1) * 10 + (time_ds / 600)
-    else:
-        # Овертаймы по 5 минут
-        return 40 + (period - 5) * 5 + (time_ds / 300)
-
-
-def fetch_game_data(game_id: str) -> Optional[dict]:
-    """
-    Загружает данные о матче из API.
-    
-    Returns:
-        dict с данными матча или None при ошибке
-    """
-    online_url = f"https://org.infobasket.su/Widget/GetOnline/{game_id}?format=json&lang=ru"
-    try:
-        r_json = requests.get(online_url, headers=HEADERS).json()
-        return r_json
-    except Exception as e:
-        print(f"[!] Ошибка при чтении данных матча: {e}")
-        return None
-
-
-def fetch_play_log(game_id: str) -> list:
-    """
-    Загружает play-by-play лог из запасного эндпоинта.
-    
-    Returns:
-        list событий или пустой список при ошибке
-    """
-    log_url = f"https://org.infobasket.su/Api/GetOnlinePlays/{game_id}?last=0"
-    try:
-        log_raw = requests.get(log_url, headers=HEADERS).text.strip('"')
-        raw_rows = [e.split(',') for e in log_raw.split(';') if e and len(e.split(',')) > 8]
-        
-        # Конвертируем сырые строки в словари
-        events = []
-        for r in raw_rows:
-            events.append({
-                'PlayPeriod': int(r[2]),
-                'PlaySecond': int(r[3]),
-                'StartID': int(r[5]),
-                'PlayTypeID': int(r[7]),
-                'SysStatus': int(r[11])
-            })
-        return events
-    except Exception as e:
-        print(f"[!] Ошибка при загрузке лога событий: {e}")
-        return []
-
-
-def extract_events(r_json: dict, game_id: str) -> tuple:
-    """
-    Извлекает события из JSON или загружает из лога.
-    
-    Returns:
-        (events_list, starts_map, team1_name, team2_name)
-    """
-    team1_name = r_json['OnlineTeams'][1]['TeamName1']
-    team2_name = r_json['OnlineTeams'][2]['TeamName1']
-    
-    # Маппинг: StartID -> Номер команды
-    starts = {s['StartID']: s['TeamNumber'] for s in r_json.get('OnlineStarts', [])}
-    
-    # Пробуем достать события из самого JSON
-    events_list = r_json.get('OnlinePlays', [])
-    
-    # Если в JSON событий нет, лезем в текстовый лог
-    if not events_list:
-        print("[i] В основном JSON пусто, загружаю запасной эндпоинт...")
-        events_list = fetch_play_log(game_id)
-    
-    return events_list, starts, team1_name, team2_name
-
-
-def process_score_events(events: list, starts: dict) -> Optional[dict]:
-    """
-    Обрабатывает события набора очков и строит прогрессии.
-    
-    Returns:
-        dict с данными для графиков или None если событий нет
-    """
-    time_points = [0]
-    score_a = [0]
-    score_b = [0]
-    lead_margin = [0]
-    curr_a, curr_b = 0, 0
-    
-    # Сортируем события по времени
-    events_sorted = sorted(events, key=lambda x: (x['PlayPeriod'], x['PlaySecond']))
-    
-    for ev in events_sorted:
-        if ev.get('SysStatus') == 0:
-            continue  # Пропускаем удаленные события
-        
-        type_id = ev['PlayTypeID']
-        if type_id in [1, 2, 3]:  # Только броски
-            pts = {1: 1, 2: 2, 3: 3}[type_id]
-            t_num = starts.get(ev['StartID'], 0)
-            
-            if t_num == 1:
-                curr_a += pts
-            elif t_num == 2:
-                curr_b += pts
-            else:
-                continue  # Непонятно чьё очко
-            
-            abs_t = get_event_abs_time(ev['PlayPeriod'], ev['PlaySecond'])
-            
-            time_points.append(abs_t)
-            score_a.append(curr_a)
-            score_b.append(curr_b)
-            lead_margin.append(curr_a - curr_b)
-    
-    if len(time_points) < 2:
-        return None
-    
-    return {
-        'time_points': time_points,
-        'score_a': score_a,
-        'score_b': score_b,
-        'lead_margin': lead_margin
-    }
+# Математика вынесена в лёгкий модуль без matplotlib (его импортирует сервер).
+# Здесь — реэкспорт для обратной совместимости CLI.
+from game_math import (
+    get_event_abs_time,
+    fetch_game_data,
+    fetch_play_log,
+    extract_events,
+    process_score_events,
+)
 
 
 def create_progression_chart(game_id: str, data: dict, team1_name: str, team2_name: str, 

@@ -1,24 +1,6 @@
-import requests
 import pandas as pd
 
-BASE_URL = "https://org.infobasket.su"
-
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer': 'https://belarus.russiabasket.ru/'
-}
-
-
-def _get_json(path, params=None):
-    """Базовый GET-запрос к API с возвратом JSON. Возвращает None при ошибке."""
-    url = f"{BASE_URL}/{path}"
-    try:
-        response = requests.get(url, headers=HEADERS, params=params, timeout=30)
-        response.raise_for_status()
-        return response.json()
-    except Exception as e:
-        print(f"[-] Ошибка запроса {path}: {e}")
-        return None
+from api_client import get_json as _get_json
 
 
 def _fmt(val, default="—"):
@@ -108,16 +90,18 @@ def pick_best_comp(team_id, season_id):
     (среди турниров Level >= 1, иначе — корневой элемент сезона).
 
     Returns:
-        dict с CompID и CompNameRu (или None)
+        (comp_dict, stats_dict) — статистика лучшего турнира уже загружена,
+        повторный запрос не нужен. (None, None) при ошибке.
     """
     comps = get_team_comps(team_id, season_id)
     if not comps:
-        return None
+        return None, None
 
     level1 = [c for c in comps if c.get('Level', 0) >= 1]
     candidates = level1 if level1 else comps
 
     best_comp = None
+    best_stats = None
     best_games = -1
     for c in candidates:
         stats = get_team_stats(team_id, c['CompID'])
@@ -125,7 +109,11 @@ def pick_best_comp(team_id, season_id):
         if games > best_games:
             best_games = games
             best_comp = c
-    return best_comp or candidates[0]
+            best_stats = stats
+    if best_comp is None:
+        best_comp = candidates[0]
+        best_stats = get_team_stats(team_id, best_comp['CompID'])
+    return best_comp, best_stats
 
 
 def build_roster_df(roster):
@@ -234,12 +222,12 @@ def _fetch_season_block(team_id, season):
         dict: season, comp, roster, roster_df, coaches_df, stats, stats_df
         или None при ошибке
     """
-    comp = pick_best_comp(team_id, season['CompID'])
+    comp, stats = pick_best_comp(team_id, season['CompID'])
     if not comp:
         return None
 
     roster = get_team_roster(team_id, comp['CompID'])
-    stats = get_team_stats(team_id, comp['CompID'])
+    # stats уже загружена в pick_best_comp — повторно не качаем
     if roster is None and stats is None:
         return None
 

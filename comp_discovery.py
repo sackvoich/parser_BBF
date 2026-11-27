@@ -3,38 +3,30 @@
 
 Логика:
     1. Иерархия API: Сезон -> Федерация -> Раздел (Мужчины/Женщины/...) -> Турнир -> Этапы.
-    2. Точка входа — корень БФБ текущего сезона (BFB_ROOT_ID).
-    3. Обход дерева вниз до листьев; турнир считается активным, если у него
-       есть матчи в календаре рядом с текущей датой (±window_days).
-    4. Календарь по родительскому узлу агрегирует матчи всех дочерних этапов,
-       поэтому достаточно одного запроса на турнир.
-
-Зачем: пользователю не нужно искать ID турнира — приложение само покажет
-играющиеся сейчас соревнования.
+    2. Точка входа — корень БФБ текущего сезона (ищется динамически через несколько команд).
+    3. Турнир считается активным, если у него есть матчи в календаре ±window_days.
+    4. Календарь по родительскому узлу агрегирует матчи всех дочерних этапов.
+    5. Календари турниров опрашиваются ПАРАЛЛЕЛЬНО (ThreadPoolExecutor).
 """
-import requests
-from datetime import datetime, date
+from datetime import date, datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor
 
-BASE_URL = "https://org.infobasket.su"
+from api_client import get_json as _get_json
 
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer': 'https://belarus.russiabasket.ru/'
-}
+# Часовой пояс БФБ (Минск, UTC+3) — фиксированный, чтобы «сегодня»
+# не съезжало на серверах в UTC (Render) с полуночи до 3 ночи.
+MINSK_TZ = timezone(timedelta(hours=3))
 
-# Корень БФБ сезона 2026/2027 (определяется через дерево: 56293 -> БФБ)
+# Резервный корень БФБ сезона 2026/2027 (если динамический поиск не сработал)
 BFB_ROOT_ID = 56296
 
+# Команды-«якоря» для поиска актуального сезона (несколько клубов, не только Гродно)
+ANCHOR_TEAM_IDS = (25722, 25724, 25802)  # Борисфен, Гродно-93, МИНСК
 
-def _get_json(path, params=None, timeout=20):
-    """GET-запрос с возвратом JSON или None."""
-    try:
-        r = requests.get(f"{BASE_URL}/{path}", headers=HEADERS, params=params, timeout=timeout)
-        r.raise_for_status()
-        data = r.json()
-        return data if not isinstance(data, str) else None  # API шлёт "BadRequest" строкой
-    except Exception:
-        return None
+
+def today_minsk():
+    """Текущая дата по Минску (независимо от TZ сервера)."""
+    return datetime.now(MINSK_TZ).date()
 
 
 def get_comps_children(comp_id):
@@ -58,74 +50,71 @@ def get_calendar_games(comp_id, days_back=7, days_forward=7):
 
 def find_bfb_root():
     """
-    Актуальный корень БФБ: определяется по дереву сезонов через известную команду.
-    Fallback на захардкоженный ID.
+    Актуальный корень БФБ: ищем свежий сезон через несколько команд-якорей,
+    затем в дереве сезона находим узел «БФБ». Fallback — резервный ID.
     """
-    try:
-        data = _get_json("Widget/GetTeamSeasons/25724", {'format': 'json', 'lang': 'ru'})
-        if isinstance(data, list) and data:
-            season_id = data[0]['CompID']  # самый свежий сезон
-            for child in get_comps_children(season_id):
-                if child.get('CompShortNameRu') == 'БФБ':
-                    return child['CompID']
-    except Exception:
-        pass
+    for team_id in ANCHOR_TEAM_IDS:
+        try:
+            data = _get_json(f"Widget/GetTeamSeasons/{team_id}", {'format': 'json', 'lang': 'ru'})
+            if isinstance(data, list) and data:
+                season_id = data[0]['CompID']  # самый свежий сезон
+                for child in get_comps_children(season_id):
+                    if child.get('CompShortNameRu') == 'БФБ':
+                        return child['CompID']
+        except Exception:
+            continue
     return BFB_ROOT_ID
 
 
-def _walk_tree(comp_id, depth=0, max_depth=5):
-    """
-    Рекурсивный обход дерева узлов: возвращает список узлов
-    (comp_id, name, parent_names).
-    """
-    children = get_comps_children(comp_id)
-    if not children or depth >= max_depth:
-        return [(comp_id, '', [])]
+def _parse_game_date(g):
+    """dd.mm.yyyy -> date (date.max при мусоре)."""
+    try:
+        d, m, y = g.get('GameDate', '').split('.')
+        return date(int(y), int(m), int(d))
+    except Exception:
+        return date.max
 
-    nodes = []
-    for child in children:
-        cid = child.get('CompID')
-        name = child.get('CompShortNameRu') or child.get('CompNameRu') or ''
-        for node_cid, _, chain in _walk_tree(cid, depth + 1, max_depth):
-            if node_cid == cid:
-                nodes.append((cid, name, []))
-            else:
-                nodes.append((node_cid, '', chain + [name]))
-    return nodes
+
+def _parse_game_time(g):
+    """HH:MM -> минуты от полуночи (для сортировки внутри одного дня)."""
+    raw = g.get('GameTimeMsk') or g.get('GameTime') or ''
+    try:
+        h, m = str(raw).split(':')[:2]
+        return int(h) * 60 + int(m)
+    except Exception:
+        return 24 * 60  # без времени — в конец дня
+
+
+def game_sort_key(g, today=None):
+    """
+    LIVE > сегодня/будущие (по возрастанию даты и времени) > прошедшие (недавние сверху).
+    Внутри одного дня матчи сортируются по времени начала.
+    """
+    if today is None:
+        today = today_minsk()
+    status = g.get('GameStatus', 0)
+    gd = _parse_game_date(g)
+    tm = _parse_game_time(g)
+    if status == 2:
+        return (0, 0, tm)
+    if gd >= today:
+        return (1, gd.toordinal(), tm)
+    return (2, -gd.toordinal(), -tm)
+
+
+def sort_games(games):
+    """Хронологическая сортировка матчей (LIVE сверху, затем ближайшие)."""
+    today = today_minsk()
+    return sorted(games, key=lambda g: game_sort_key(g, today))
 
 
 def refresh_comp_games(comp_entry, days_back=7, days_forward=7):
     """
     Точечное обновление списка матчей одного турнира (без полного ре-скана).
-
-    Args:
-        comp_entry: dict из discover_active_comps() — обновляет по ссылке 'games'
-        days_back, days_forward: окно календаря
-
-    Returns:
-        int: количество матчей после обновления
+    Обновляет comp_entry по ссылке. Возвращает количество матчей.
     """
     games = get_calendar_games(comp_entry['comp_id'], days_back, days_forward)
-
-    def parse_game_date(g):
-        try:
-            d, m, y = g.get('GameDate', '').split('.')
-            return date(int(y), int(m), int(d))
-        except Exception:
-            return date.max
-
-    today = date.today()
-
-    def game_sort_key(g):
-        status = g.get('GameStatus', 0)
-        gd = parse_game_date(g)
-        if status == 2:
-            return (0, 0)
-        if gd >= today:
-            return (1, gd.toordinal())
-        return (2, -gd.toordinal())
-
-    games_sorted = sorted(games, key=game_sort_key)
+    games_sorted = sort_games(games)
     comp_entry['games'] = games_sorted
     comp_entry['games_count'] = len(games_sorted)
     if games_sorted:
@@ -143,17 +132,11 @@ def discover_active_comps(days_back=7, days_forward=7, verbose=False):
     """
     Находит активные турниры БФБ: обходит дерево от корня и проверяет календарь.
 
-    Стратегия (быстрая):
-      1. Берём разделы БФБ (Мужчины, Женщины, Юноши, Девушки).
-      2. Для каждого раздела берём турниры (BETERA-Чемпионат, Кубок, ...).
-      3. Проверяем календарь турнира-родителя (один запрос — все этапы).
-      4. Турнир активен, если есть матчи в окне ±N дней.
+    Календари всех турниров опрашиваются параллельно (до 8 потоков).
 
     Returns:
-        list[dict]: {
-            'comp_id', 'name', 'section', 'games_count', 'games',
-            'nearest_date', 'nearest_game'
-        } — отсортирован по количеству игр (по убыванию)
+        list[dict]: {comp_id, name, section, games_count, games,
+                     nearest_date, nearest_game} — по убыванию числа игр
     """
     def log(msg):
         if verbose:
@@ -163,77 +146,59 @@ def discover_active_comps(days_back=7, days_forward=7, verbose=False):
     log(f"[i] Корень БФБ: {root}")
 
     sections = get_comps_children(root)
-    active = []
 
-    for section in sections:
-        sec_id = section.get('CompID')
-        sec_name = section.get('CompShortNameRu') or ''
-        if not sec_name:
+    # Собираем список турниров (разделы опрашиваем параллельно)
+    section_list = [
+        (s.get('CompID'), s.get('CompShortNameRu') or '')
+        for s in sections if s.get('CompID') and (s.get('CompShortNameRu') or '')
+    ]
+
+    tournaments = []  # (t_id, t_name, sec_name)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for (sec_id, sec_name), children in zip(
+            section_list,
+            pool.map(lambda sc: get_comps_children(sc[0]), section_list)
+        ):
+            for t in children:
+                t_id = t.get('CompID')
+                t_name = t.get('CompShortNameRu') or t.get('CompNameRu') or ''
+                if t_id and t_name:
+                    tournaments.append((t_id, t_name, sec_name))
+
+    # Календари турниров — параллельно
+    active = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        calendars = list(pool.map(
+            lambda t: get_calendar_games(t[0], days_back, days_forward),
+            tournaments
+        ))
+
+    for (t_id, t_name, sec_name), games in zip(tournaments, calendars):
+        log(f"[i] {sec_name} / {t_name} ({t_id}): {len(games)} матчей")
+        if not games:
             continue
 
-        # Турниры внутри раздела
-        tournaments = get_comps_children(sec_id)
-        # Некоторые узлы (например, списки судей) — пропускаем без детей и без матчей
-        for t in tournaments:
-            t_id = t.get('CompID')
-            t_name = t.get('CompShortNameRu') or t.get('CompNameRu') or ''
-            if not t_id or not t_name:
-                continue
+        games_sorted = sort_games(games)
+        nearest = games_sorted[0]
+        active.append({
+            'comp_id': t_id,
+            'name': t_name,
+            'section': sec_name,
+            'games_count': len(games),
+            'games': games_sorted,
+            'nearest_date': nearest.get('GameDate', ''),
+            'nearest_game': nearest,
+        })
 
-            games = get_calendar_games(t_id, days_back, days_forward)
-            log(f"[i] {sec_name} / {t_name} ({t_id}): {len(games)} матчей")
-
-            if not games:
-                continue
-
-            # Парсим дату матча (dd.mm.yyyy) для честной хронологической сортировки
-            def parse_game_date(g):
-                try:
-                    d, m, y = g.get('GameDate', '').split('.')
-                    return date(int(y), int(m), int(d))
-                except Exception:
-                    return date.max
-
-            today = date.today()
-
-            # Ближайшая игра: LIVE > идёт сегодня > будущие (ближайшие сверху) > прошедшие (недавние сверху)
-            def game_sort_key(g):
-                status = g.get('GameStatus', 0)
-                gd = parse_game_date(g)
-                if status == 2:
-                    return (0, 0)  # LIVE всегда сверху
-                if gd >= today:
-                    return (1, gd.toordinal())  # сегодня и будущие по возрастанию
-                return (2, -gd.toordinal())  # прошедшие: недавние сверху
-
-            games_sorted = sorted(games, key=game_sort_key)
-            nearest = games_sorted[0]
-
-            active.append({
-                'comp_id': t_id,
-                'name': t_name,
-                'section': sec_name,
-                'games_count': len(games),
-                'games': games_sorted,
-                'nearest_date': nearest.get('GameDate', ''),
-                'nearest_game': nearest,
-            })
-
-    # Сортировка: сначала с бОльшим числом матчей
     active.sort(key=lambda x: x['games_count'], reverse=True)
     return active
 
 
 def format_comps_list(active_comps):
-    """
-    Формирует читаемый список активных турниров для отображения.
-
-    Returns:
-        list[str]: строки вида "BETERA-Чемпионат (Мужчины) — 17 матчей, ближайший 01.10.2026"
-    """
+    """Читаемый список активных турниров для CLI."""
     lines = []
     for c in active_comps:
-        live = c['nearest_game'].get('GameStatus') == 2
+        live = has_live_games(c)
         suffix = " (сейчас LIVE!)" if live else ""
         lines.append(
             f"{c['name']} ({c['section']}) — {c['games_count']} матчей, ближайший: {c['nearest_date']}{suffix}"

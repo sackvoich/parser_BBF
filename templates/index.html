@@ -87,12 +87,12 @@
       </div>
 
       <div class="card">
-        <div class="input-group">
-          <input type="text" id="cal-comp-id" class="form-control" placeholder="ID этапа турнира (напр. 56310, 50758)" style="width: 260px;">
+        <form id="form-calendar" class="input-group">
+          <input type="text" id="cal-comp-id" class="form-control" placeholder="ID этапа турнира (напр. 56310, 50758)" style="width: 260px;" inputmode="numeric">
           <input type="number" id="cal-days-back" class="form-control" value="14" min="1" max="90" style="width: 110px;" title="Дней назад">
           <input type="number" id="cal-days-fwd" class="form-control" value="14" min="0" max="90" style="width: 110px;" title="Дней вперёд">
-          <button id="btn-calendar-search" class="btn btn-primary">🔍 Найти матчи</button>
-        </div>
+          <button type="submit" id="btn-calendar-search" class="btn btn-primary">🔍 Найти матчи</button>
+        </form>
       </div>
 
       <div id="calendar-results"></div>
@@ -109,10 +109,14 @@
       </div>
 
       <div class="card">
-        <div class="input-group">
-          <input type="text" id="match-game-id" class="form-control" placeholder="ID матча (напр. 1016417, 1093990)" style="width: 280px;">
-          <button id="btn-match-parse" class="btn btn-primary">▶ Парсить матч</button>
-        </div>
+        <form id="form-match" class="input-group">
+          <input type="text" id="match-game-id" class="form-control" placeholder="ID матча (напр. 1016417, 1093990)" style="width: 280px;" inputmode="numeric">
+          <button type="submit" id="btn-match-parse" class="btn btn-primary">▶ Парсить матч</button>
+          <label class="toggle-container" title="Показывать служебные маркерные события в play-by-play">
+            <input type="checkbox" id="pbp-markers-toggle">
+            <span>Служебные маркеры PBP</span>
+          </label>
+        </form>
       </div>
 
       <div id="match-details-container">
@@ -133,10 +137,16 @@
       </div>
 
       <div class="card">
-        <div class="input-group">
-          <input type="text" id="team-id-input" class="form-control" placeholder="ID команды (напр. 25724 - Гродно-93, 25722 - Борисфен)" style="width: 320px;">
+        <form id="form-team" class="input-group">
+          <input type="text" id="team-id-input" class="form-control" placeholder="ID команды (напр. 25724 - Гродно-93, 25722 - Борисфен)" style="width: 320px;" inputmode="numeric">
           <input type="number" id="team-min-games" class="form-control" value="5" min="0" max="25" style="width: 130px;" title="Мин. игр чтобы не тянуть прошлый сезон">
-          <button id="btn-team-parse" class="btn btn-primary">👥 Парсить команду</button>
+          <button type="submit" id="btn-team-parse" class="btn btn-primary">👥 Парсить команду</button>
+        </form>
+        <div id="team-season-block" style="display: none; margin-top: 0.75rem;">
+          <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 0.3rem;">Сезон:</label>
+          <select id="team-season-select" class="form-control" style="min-width: 280px;">
+            <option value="">Последний доступный</option>
+          </select>
         </div>
       </div>
 
@@ -158,10 +168,10 @@
       </div>
 
       <div class="card">
-        <div class="input-group">
-          <input type="text" id="tour-root-id" class="form-control" placeholder="ID сезона (напр. 56293, 50788)" style="width: 280px;">
-          <button id="btn-tour-find-stages" class="btn btn-secondary">🔍 Найти этапы</button>
-        </div>
+        <form id="form-tournament" class="input-group">
+          <input type="text" id="tour-root-id" class="form-control" placeholder="ID сезона (напр. 56293, 50788)" style="width: 280px;" inputmode="numeric">
+          <button type="submit" id="btn-tour-find-stages" class="btn btn-secondary">🔍 Найти этапы</button>
+        </form>
 
         <div id="tour-stages-list"></div>
 

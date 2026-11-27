@@ -1,42 +1,51 @@
-import os
-import io
-import requests
-import pandas as pd
-from datetime import datetime, date
-from typing import Optional, List, Dict, Any
+"""
+BBF Basketball Analytics Hub — FastAPI бэкенд.
 
-from fastapi import FastAPI, Query, HTTPException, Response
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+Принципы:
+- Роуты — обычные def (FastAPI выполняет их в пуле потоков, event loop не блокируется)
+- Все данные матча отдаются одним бандлом /api/match/{id}/full (1 запрос к ИнфоБаскету)
+- CSV генерируются в памяти (io.StringIO + Response) — ноль файлов на диске, ноль гонок
+- Кэш активных турниров: per-window ключ + TTL + Lock
+- Валидация всех ID: только цифры
+"""
+import io
+import re
+import time
+import threading
+from datetime import datetime
+from typing import Optional
+
+import pandas as pd
+from fastapi import FastAPI, Query, HTTPException, Path
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.requests import Request
 from fastapi.middleware.cors import CORSMiddleware
+import os
 
-# Импорт существующих парсеров
-from stats_parser import run_stats_calculation
-from match_parser import ultimate_match_parser, get_match_summary
-from match_finder import find_recent_matches
-from game_tracker import build_game_charts, extract_events, process_score_events, fetch_game_data
-from foul_parser import parse_fouls, save_fouls_to_csv
-from team_parser import parse_team, save_team_to_csv, get_team_seasons
-from pbp_parser import parse_play_by_play, build_summary_df, save_summary_to_csv, save_pbp_to_csv
+from api_client import get_online, get_json, invalidate_game
+from match_parser import get_match_summary, compute_match_tables
+from foul_parser import parse_fouls
+from pbp_parser import parse_play_by_play, build_summary_df
+from team_parser import parse_team, get_team_seasons
+from stats_parser import compute_standings, safe_filename
 from comp_discovery import discover_active_comps, refresh_comp_games, has_live_games
+from game_math import fetch_game_data, extract_events, process_score_events
 
 app = FastAPI(
     title="BBF Basketball Analytics Hub",
-    description="Парсер и интерактивный аналитический портал белорусского баскетбола (БФБ)",
-    version="2.0.0"
+    description="Парсер и аналитический портал белорусского баскетбола (БФБ)",
+    version="2.1.0"
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Монтирование статики и шаблонов
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 TEMPLATES_DIR = os.path.join(os.path.dirname(__file__), "templates")
 os.makedirs(STATIC_DIR, exist_ok=True)
@@ -45,68 +54,102 @@ os.makedirs(TEMPLATES_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 templates = Jinja2Templates(directory=TEMPLATES_DIR)
 
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer': 'https://belarus.russiabasket.ru/'
-}
+# === Валидация ID (только цифры, защита от path traversal и мусора) ===
+ID_PATTERN = re.compile(r'^\d{1,12}$')
 
-# Кэш для активных турниров (в памяти)
-_active_comps_cache: Dict[str, Any] = {
-    "data": None,
-    "window": None,
-    "last_refresh": None
-}
+
+def validate_id(value: str, label: str = "ID") -> str:
+    if not ID_PATTERN.match(str(value)):
+        raise HTTPException(status_code=422, detail=f"{label} должен быть числом (получено: {value!r})")
+    return str(value)
+
+
+# === Кэш активных турниров: ключ = окно дат, TTL, Lock ===
+COMPS_CACHE_TTL = 90  # секунд
+_comps_cache = {}     # (days_back, days_forward) -> {"data": [...], "ts": monotonic}
+_comps_lock = threading.Lock()
+
+
+def _comps_cache_get(window):
+    with _comps_lock:
+        entry = _comps_cache.get(window)
+        if entry and time.monotonic() - entry["ts"] < COMPS_CACHE_TTL:
+            # Возвращаем глубокую копию списка записей, чтобы refresh не мутировал кэш
+            return [dict(c) for c in entry["data"]]
+    return None
+
+
+def _comps_cache_set(window, data):
+    with _comps_lock:
+        _comps_cache[window] = {"data": data, "ts": time.monotonic()}
+
+
+def _df_records(df):
+    """DataFrame -> list[dict] с заполнением пустых значений."""
+    if df is None or df.empty:
+        return []
+    return df.fillna("").to_dict(orient="records")
+
+
+def _csv_response(df: pd.DataFrame, filename: str) -> Response:
+    """CSV в памяти (utf-8-sig для Excel) — без записи на диск."""
+    buf = io.StringIO()
+    df.to_csv(buf, index=False, encoding='utf-8-sig')
+    return Response(
+        content=buf.getvalue().encode('utf-8-sig'),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index_page(request: Request):
-    """Главная страница аналитического портала."""
+def index_page(request: Request):
+    """Главная страница портала."""
     return templates.TemplateResponse(request=request, name="index.html")
 
 
 # ==========================================
-# API: АКТИВНЫЕ ТУРНИРЫ (ГЛАВНАЯ)
+# API: АКТИВНЫЕ ТУРНИРЫ
 # ==========================================
 @app.get("/api/comps/active")
-async def get_active_comps(
+def get_active_comps(
     days_back: int = Query(7, ge=1, le=30),
     days_forward: int = Query(7, ge=1, le=30),
     force_refresh: bool = Query(False)
 ):
-    """Возвращает список активных турниров и их ближайшие матчи."""
-    cache_key = f"{days_back}_{days_forward}"
-    if not force_refresh and _active_comps_cache["data"] and _active_comps_cache["window"] == cache_key:
-        return {
-            "status": "cached",
-            "last_refresh": _active_comps_cache["last_refresh"],
-            "competitions": _active_comps_cache["data"]
-        }
+    """Список активных турниров и их матчи (кэш per-window с TTL)."""
+    window = (days_back, days_forward)
+    if not force_refresh:
+        cached = _comps_cache_get(window)
+        if cached is not None:
+            return {"status": "cached", "competitions": cached}
 
     try:
         comps = discover_active_comps(days_back=days_back, days_forward=days_forward, verbose=False)
-        _active_comps_cache["data"] = comps
-        _active_comps_cache["window"] = cache_key
-        _active_comps_cache["last_refresh"] = datetime.now().isoformat()
-        return {
-            "status": "success",
-            "last_refresh": _active_comps_cache["last_refresh"],
-            "competitions": comps
-        }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ошибка обнаружения турниров: {str(e)}")
+        raise HTTPException(status_code=502, detail=f"Ошибка обнаружения турниров: {e}")
+
+    _comps_cache_set(window, comps)
+    return {
+        "status": "success",
+        "last_refresh": datetime.now().isoformat(),
+        "competitions": comps,
+    }
 
 
 @app.get("/api/comps/refresh-live")
-async def refresh_live_comps(
+def refresh_live_comps(
     days_back: int = Query(7, ge=1, le=30),
     days_forward: int = Query(7, ge=1, le=30)
 ):
-    """Быстрое точечное обновление результатов/счетов без перестройки дерева."""
-    comps = _active_comps_cache.get("data")
-    if not comps:
+    """
+    Быстрое точечное обновление матчей. Работает со СВОЕЙ копией кэша
+    для конкретного окна — чужие окна не перетираются.
+    """
+    window = (days_back, days_forward)
+    comps = _comps_cache_get(window)
+    if comps is None:
         comps = discover_active_comps(days_back=days_back, days_forward=days_forward, verbose=False)
-        _active_comps_cache["data"] = comps
-        _active_comps_cache["window"] = f"{days_back}_{days_forward}"
     else:
         for comp in comps:
             try:
@@ -114,11 +157,11 @@ async def refresh_live_comps(
             except Exception:
                 pass
 
-    _active_comps_cache["last_refresh"] = datetime.now().isoformat()
+    _comps_cache_set(window, comps)
     return {
         "status": "updated",
-        "last_refresh": _active_comps_cache["last_refresh"],
-        "competitions": comps
+        "last_refresh": datetime.now().isoformat(),
+        "competitions": comps,
     }
 
 
@@ -126,333 +169,342 @@ async def refresh_live_comps(
 # API: КАЛЕНДАРЬ
 # ==========================================
 @app.get("/api/calendar")
-async def get_calendar(
-    comp_id: str = Query(..., description="ID турнира или этапа"),
+def get_calendar(
+    comp_id: str = Query(...),
     days_back: int = Query(14, ge=1, le=90),
     days_forward: int = Query(14, ge=0, le=90)
 ):
-    """Получает расписание и результаты матчей турнира."""
-    url = f"https://org.infobasket.su/Comp/GetCalendarCarousel/?comps={comp_id}&from=today-{days_back}&to=today+{days_forward}&format=json&lang=ru"
+    """Расписание и результаты матчей турнира."""
+    validate_id(comp_id, "ID турнира")
+    games = get_json(
+        "Comp/GetCalendarCarousel/",
+        {'comps': comp_id, 'from': f'today-{days_back}', 'to': f'today+{days_forward}', 'format': 'json', 'lang': 'ru'}
+    )
+    if not isinstance(games, list):
+        return {"matches": []}
+
+    matches = []
+    for g in games:
+        game_status = g.get('GameStatus', 0)
+        if game_status == 1:
+            status_str = "ЗАВЕРШЕН"
+            score = f"{g.get('ScoreA', 0)}:{g.get('ScoreB', 0)}"
+        elif game_status == 2:
+            status_str = "LIVE"
+            score = f"{g.get('ScoreA', 0)}:{g.get('ScoreB', 0)}"
+        else:
+            status_str = "ЗАПЛАНИРОВАН"
+            score = g.get('GameTimeMsk') or g.get('GameTime') or "--:--"
+
+        matches.append({
+            "id": g.get("GameID"),
+            "date": g.get("GameDate"),
+            "day": g.get("DayOfWeekRu") or "",
+            "time": g.get("GameTimeMsk") or g.get("GameTime") or "",
+            "team_a": (g.get("ShortTeamNameAru") or g.get("TeamNameAru") or "").strip(),
+            "team_b": (g.get("ShortTeamNameBru") or g.get("TeamNameBru") or "").strip(),
+            "score": score,
+            "status": status_str,
+            "status_code": game_status,
+            "tournament": g.get("CompNameRu") or ""
+        })
+    return {"matches": matches}
+
+
+# ==========================================
+# API: МАТЧ — ЕДИНЫЙ БАНДЛ
+# ==========================================
+def _build_match_bundle(game_id: str, include_markers: bool = False, force_refresh: bool = False):
+    """
+    Собирает ВСЁ по матчу из ОДНОГО загруженного GetOnline JSON:
+    summary, players, teams, fouls, pbp, charts.
+    """
+    if force_refresh:
+        invalidate_game(game_id)
+    data = get_online(game_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Матч не найден или API недоступен")
+
+    summary = get_match_summary(game_id, data=data)
+    player_df, team_df = compute_match_tables(game_id, roster_data=data)
+    fouls_df = parse_fouls(game_id, verbose=False, data=data)
+    pbp_df = parse_play_by_play(game_id, include_markers=include_markers, verbose=False, data=data)
+
+    # Графики: события из того же JSON (лог догрузится из кэша при необходимости)
+    charts = None
     try:
-        res = requests.get(url, headers=HEADERS, timeout=20)
-        res.raise_for_status()
-        games = res.json()
-        if not isinstance(games, list):
-            return {"matches": []}
+        events_list, starts, t1, t2 = extract_events(data, game_id)
+        proc = process_score_events(events_list, starts)
+        if proc:
+            charts = {"team1": t1, "team2": t2, **proc}
+    except Exception:
+        charts = None
 
-        matches = []
-        for g in games:
-            game_status = g.get('GameStatus', 0)
-            if game_status == 1:
-                status_str = "ЗАВЕРШЕН"
-                score = f"{g.get('ScoreA', 0)}:{g.get('ScoreB', 0)}"
-            elif game_status == 2:
-                status_str = "LIVE"
-                score = f"{g.get('ScoreA', 0)}:{g.get('ScoreB', 0)}"
-            else:
-                status_str = "ЗАПЛАНИРОВАН"
-                score = g.get('GameTimeMsk') or g.get('GameTime') or "--:--"
+    personal_fouls = 0
+    if fouls_df is not None and not fouls_df.empty:
+        personal_fouls = int(fouls_df['Тип фола'].str.contains('Личный', na=False).sum())
 
-            matches.append({
-                "id": g.get("GameID"),
-                "date": g.get("GameDate"),
-                "day": g.get("DayOfWeekRu") or "",
-                "time": g.get("GameTimeMsk") or g.get("GameTime") or "",
-                "team_a": (g.get("ShortTeamNameAru") or g.get("TeamNameAru") or "").strip(),
-                "team_b": (g.get("ShortTeamNameBru") or g.get("TeamNameBru") or "").strip(),
-                "score": score,
-                "status": status_str,
-                "status_code": game_status,
-                "tournament": g.get("CompNameRu") or ""
-            })
-        return {"matches": matches}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ошибка календаря: {str(e)}")
+    scored_count = 0
+    if pbp_df is not None and not pbp_df.empty:
+        scored_count = int(pbp_df['Событие'].str.contains('забит', na=False).sum())
+
+    return {
+        "game_id": game_id,
+        "summary": summary,
+        "players": _df_records(player_df),
+        "teams": _df_records(team_df),
+        "fouls": {
+            "rows": _df_records(fouls_df),
+            "total": len(fouls_df) if fouls_df is not None else 0,
+            "personal": personal_fouls,
+        },
+        "pbp": {
+            "rows": _df_records(pbp_df),
+            "total": len(pbp_df) if pbp_df is not None else 0,
+            "scored_count": scored_count,
+        },
+        "charts": charts,
+    }
 
 
-# ==========================================
-# API: МАТЧ (СВОДКА, ИГРОКИ, КОМАНДЫ, ИНФО)
-# ==========================================
+@app.get("/api/match/{game_id}/full")
+def get_match_full(
+    game_id: str = Path(...),
+    include_markers: bool = Query(False),
+    force_refresh: bool = Query(False)
+):
+    """Единый бандл: вся информация о матче одним запросом."""
+    validate_id(game_id, "ID матча")
+    return _build_match_bundle(game_id, include_markers=include_markers, force_refresh=force_refresh)
+
+
 @app.get("/api/match/{game_id}/summary")
-async def get_match_meta(game_id: str):
+def get_match_meta(game_id: str = Path(...)):
     """Метаданные матча (Match Header)."""
+    validate_id(game_id, "ID матча")
     summary = get_match_summary(game_id)
     if not summary:
         raise HTTPException(status_code=404, detail="Данные о матче не найдены")
     return summary
 
 
-@app.get("/api/match/{game_id}/details")
-async def get_match_full_details(game_id: str):
-    """Комплексный парсинг статистики игроков и команд матча."""
-    players_file = f"match_{game_id}_players.csv"
-    teams_file = f"match_{game_id}_teams_total.csv"
-
-    # Запускаем парсер, если файлов нет или для актуализации
-    ultimate_match_parser(game_id)
-
-    if not os.path.exists(players_file):
-        raise HTTPException(status_code=404, detail="Не удалось распарсить матч")
-
-    df_p = pd.read_csv(players_file, encoding='utf-8-sig')
-    df_t = pd.read_csv(teams_file, encoding='utf-8-sig')
-
-    summary = get_match_summary(game_id)
-
-    return {
-        "summary": summary,
-        "players": df_p.fillna("").to_dict(orient="records"),
-        "teams": df_t.fillna("").to_dict(orient="records")
-    }
-
-
-@app.get("/api/match/{game_id}/fouls")
-async def get_match_fouls_api(game_id: str):
-    """Список фолов матча с хронологией."""
-    df_f = parse_fouls(game_id, verbose=False)
-    if df_f is None or df_f.empty:
-        return {"fouls": [], "total": 0, "personal": 0}
-
-    save_fouls_to_csv(df_f, game_id, verbose=False)
-    personal = len(df_f[df_f['Тип фола'].str.contains('Личный', na=False)])
-
-    return {
-        "fouls": df_f.fillna("").to_dict(orient="records"),
-        "total": len(df_f),
-        "personal": personal
-    }
-
-
-@app.get("/api/match/{game_id}/pbp")
-async def get_match_pbp_api(game_id: str, include_markers: bool = Query(False)):
-    """Полный Play-by-Play протокол матча."""
-    df_pbp = parse_play_by_play(game_id, include_markers=include_markers, verbose=False)
-    if df_pbp is None or df_pbp.empty:
-        return {"events": [], "total": 0}
-
-    save_pbp_to_csv(df_pbp, game_id, verbose=False)
-
-    scored = len(df_pbp[df_pbp['Событие'].str.contains('забит', na=False)])
-
-    return {
-        "events": df_pbp.fillna("").to_dict(orient="records"),
-        "total": len(df_pbp),
-        "scored_count": scored
-    }
-
-
-@app.get("/api/match/{game_id}/charts-data")
-async def get_match_charts_data(game_id: str):
-    """Сырые данные для рендеринга интерактивных графиков на клиенте (Chart.js/Canvas)."""
-    r_json = fetch_game_data(game_id)
-    if not r_json:
-        raise HTTPException(status_code=404, detail="Матч не найден")
-
-    events_list, starts, t1_name, t2_name = extract_events(r_json, game_id)
-    proc = process_score_events(events_list, starts)
-    if not proc:
-        raise HTTPException(status_code=400, detail="Недостаточно событий со счетом")
-
-    return {
-        "team1": t1_name,
-        "team2": t2_name,
-        "time_points": proc["time_points"],
-        "score_a": proc["score_a"],
-        "score_b": proc["score_b"],
-        "lead_margin": proc["lead_margin"]
-    }
-
-
 # ==========================================
-# API: СКАЧИВАНИЕ CSV ДЛЯ МАТЧА
+# API: СКАЧИВАНИЕ CSV (в памяти, всегда свежие данные)
 # ==========================================
 @app.get("/api/match/{game_id}/download/{file_type}")
-async def download_match_csv(game_id: str, file_type: str):
-    """Скачивание CSV-файлов матча: players, teams, fouls, pbp, info."""
-    file_map = {
-        "players": f"match_{game_id}_players.csv",
-        "teams": f"match_{game_id}_teams_total.csv",
-        "fouls": f"match_{game_id}_fouls.csv",
-        "pbp": f"match_{game_id}_pbp.csv",
-        "info": f"match_{game_id}_info.csv",
-    }
-
-    if file_type not in file_map:
+def download_match_csv(game_id: str = Path(...), file_type: str = Path(...)):
+    """CSV матча: players, teams, fouls, pbp, info. Генерируется в памяти."""
+    validate_id(game_id, "ID матча")
+    allowed = {"players", "teams", "fouls", "pbp", "info"}
+    if file_type not in allowed:
         raise HTTPException(status_code=400, detail="Недопустимый тип файла")
 
-    file_name = file_map[file_type]
+    data = get_online(game_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Матч не найден")
 
-    # Генерация на лету, если файла нет
-    if not os.path.exists(file_name):
-        if file_type in ("players", "teams"):
-            ultimate_match_parser(game_id)
-        elif file_type == "fouls":
-            df = parse_fouls(game_id, verbose=False)
-            if df is not None:
-                save_fouls_to_csv(df, game_id, verbose=False)
-        elif file_type == "pbp":
-            df = parse_play_by_play(game_id, verbose=False)
-            if df is not None:
-                save_pbp_to_csv(df, game_id, verbose=False)
-        elif file_type == "info":
-            df = build_summary_df(game_id)
-            if df is not None:
-                save_summary_to_csv(df, game_id, verbose=False)
+    if file_type in ("players", "teams"):
+        player_df, team_df = compute_match_tables(game_id, roster_data=data)
+        df = player_df if file_type == "players" else team_df
+        suffix = "players" if file_type == "players" else "teams_total"
+    elif file_type == "fouls":
+        df = parse_fouls(game_id, verbose=False, data=data)
+        suffix = "fouls"
+    elif file_type == "pbp":
+        df = parse_play_by_play(game_id, verbose=False, data=data)
+        suffix = "pbp"
+    else:  # info
+        df = build_summary_df(game_id, summary=get_match_summary(game_id, data=data))
+        suffix = "info"
 
-    if not os.path.exists(file_name):
-        raise HTTPException(status_code=404, detail="Файл не удалось сгенерировать")
+    if df is None or df.empty:
+        raise HTTPException(status_code=404, detail="Данных для файла нет")
 
-    return FileResponse(
-        path=file_name,
-        filename=file_name,
-        media_type="text/csv"
-    )
+    return _csv_response(df, f"match_{game_id}_{suffix}.csv")
 
 
 # ==========================================
 # API: КОМАНДЫ
 # ==========================================
 @app.get("/api/team/{team_id}/seasons")
-async def get_team_seasons_api(team_id: str):
+def get_team_seasons_api(team_id: str = Path(...)):
     """Список сезонов команды."""
+    validate_id(team_id, "ID команды")
     seasons = get_team_seasons(team_id)
     if not seasons:
-        raise HTTPException(status_code=404, detail="Сезоны не найдены")
+        raise HTTPException(status_code=404, detail="Сезоны не найдены. Проверьте ID команды.")
     return {"seasons": seasons}
 
 
-@app.get("/api/team/{team_id}/parse")
-async def parse_team_api(
-    team_id: str,
-    season_id: Optional[int] = Query(None),
-    min_games: int = Query(5, ge=0, le=30)
-):
-    """Парсинг состава, тренеров и статистики команды (с прошлым сезоном)."""
-    res = parse_team(team_id, season_id=season_id, min_games=min_games, verbose=False)
-    if not res:
-        raise HTTPException(status_code=404, detail="Не удалось распарсить команду")
-
-    # Сохраняем CSV для экспорта
-    save_team_to_csv(res, verbose=False)
-
+def _team_payload(res):
     return {
         "team_id": res["team_id"],
         "team_name": res["team_name"],
         "season_name": res["season_name"],
         "comp_name": res["comp_name"],
+        "comp_id": res["current"]["comp"]["CompID"] if res.get("current") else None,
         "prev_season_name": res["prev_season_name"],
         "prev_comp_name": res["prev_comp_name"],
+        "prev_comp_id": res["previous"]["comp"]["CompID"] if res.get("previous") else None,
         "has_previous": res["previous"] is not None,
-        "roster": res["roster_df"].fillna("").to_dict(orient="records") if res.get("roster_df") is not None else [],
-        "coaches": res["coaches_df"].fillna("").to_dict(orient="records") if res.get("coaches_df") is not None else [],
-        "stats": res["stats_df"].fillna("").to_dict(orient="records") if res.get("stats_df") is not None else [],
-        "stats_prev": res["stats_prev_df"].fillna("").to_dict(orient="records") if res.get("stats_prev_df") is not None else [],
+        "roster": _df_records(res.get("roster_df")),
+        "coaches": _df_records(res.get("coaches_df")),
+        "stats": _df_records(res.get("stats_df")),
+        "stats_prev": _df_records(res.get("stats_prev_df")),
         "counts": {
             "players": len(res["roster_df"]) if res.get("roster_df") is not None else 0,
             "coaches": len(res["coaches_df"]) if res.get("coaches_df") is not None else 0,
-            "games": (res["current"]["stats"].get("GameCount") or 0) if res.get("current") else 0
-        }
+            "games": (res["current"]["stats"].get("GameCount") or 0) if res.get("current") else 0,
+        },
     }
 
 
+@app.get("/api/team/{team_id}/parse")
+def parse_team_api(
+    team_id: str = Path(...),
+    season_id: Optional[int] = Query(None),
+    min_games: int = Query(5, ge=0, le=30)
+):
+    """Парсинг состава, тренеров и статистики команды (с прошлым сезоном)."""
+    validate_id(team_id, "ID команды")
+    res = parse_team(team_id, season_id=season_id, min_games=min_games, verbose=False)
+    if not res:
+        raise HTTPException(status_code=404, detail="Не удалось распарсить команду. Проверьте ID.")
+    return _team_payload(res)
+
+
 @app.get("/api/team/{team_id}/download/{file_type}")
-async def download_team_csv(team_id: str, file_type: str):
-    """Скачивание файлов команды: roster, coaches, stats."""
-    # Ищем существующие файлы
+def download_team_csv(
+    team_id: str = Path(...),
+    file_type: str = Path(...),
+    season_id: Optional[int] = Query(None),
+    prev: bool = Query(False)
+):
+    """
+    CSV команды в памяти: roster, coaches, stats (текущий или прошлый сезон).
+    Никаких файлов на диске — баг с 404 и рандомным сезоном исключён.
+    """
+    validate_id(team_id, "ID команды")
+    allowed = {"roster", "coaches", "stats"}
+    if file_type not in allowed:
+        raise HTTPException(status_code=400, detail="Недопустимый тип файла")
+
+    res = parse_team(team_id, season_id=season_id, verbose=False)
+    if not res:
+        raise HTTPException(status_code=404, detail="Команда не найдена")
+
     if file_type == "roster":
+        df = res.get("roster_df")
         filename = f"team_{team_id}_roster.csv"
     elif file_type == "coaches":
+        df = res.get("coaches_df")
         filename = f"team_{team_id}_coaches.csv"
-    elif file_type == "stats":
-        # ищем первый попавшийся файл stats для команды
-        files = [f for f in os.listdir(".") if f.startswith(f"team_{team_id}_stats_")]
-        filename = files[0] if files else None
     else:
-        filename = None
+        if prev:
+            df = res.get("stats_prev_df")
+            comp_id = res["previous"]["comp"]["CompID"] if res.get("previous") else None
+            if df is None or comp_id is None:
+                raise HTTPException(status_code=404, detail="Статистики прошлого сезона нет")
+        else:
+            df = res.get("stats_df")
+            comp_id = res["current"]["comp"]["CompID"] if res.get("current") else None
+            if comp_id is None:
+                raise HTTPException(status_code=404, detail="Статистики нет")
+        filename = f"team_{team_id}_stats_{comp_id}.csv"
 
-    if not filename or not os.path.exists(filename):
-        # генерируем
-        res = parse_team(team_id, verbose=False)
-        if res:
-            save_team_to_csv(res, verbose=False)
+    if df is None or df.empty:
+        raise HTTPException(status_code=404, detail="Данных для файла нет")
 
-    if filename and os.path.exists(filename):
-        return FileResponse(path=filename, filename=filename, media_type="text/csv")
-    raise HTTPException(status_code=404, detail="Файл не найден")
+    return _csv_response(df, filename)
 
 
 # ==========================================
-# API: ТУРНИР (ТАБЛИЦА + ШАХМАТКА)
+# API: ТУРНИР
 # ==========================================
 @app.get("/api/tournament/stages")
-async def get_tournament_stages(root_id: str):
+def get_tournament_stages(root_id: str = Query(...)):
     """Поиск этапов турнира по ID сезона."""
-    url = f"https://org.infobasket.su/Widget/CompIssue/{root_id}?format=json&lang=ru"
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=20)
-        data = r.json()
-        stages = data.get('Comps', []) or data.get('Children', [])
-        if not stages:
-            p_comp = data.get('ParentComp', {})
-            return [{"id": root_id, "name": p_comp.get('CompShortNameRu') or 'Основной этап'}]
-        return [{"id": s['CompID'], "name": s.get('CompShortNameRu') or s.get('CompNameRu')} for s in stages]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ошибка этапов: {str(e)}")
+    validate_id(root_id, "ID сезона")
+    data = get_json(f"Widget/CompIssue/{root_id}", {'format': 'json', 'lang': 'ru'})
+    if not data:
+        raise HTTPException(status_code=404, detail="Сезон не найден")
+    stages = data.get('Comps', []) or data.get('Children', [])
+    if not stages:
+        p_comp = data.get('ParentComp', {}) or {}
+        return [{"id": root_id, "name": p_comp.get('CompShortNameRu') or 'Основной этап'}]
+    return [{"id": s['CompID'], "name": s.get('CompShortNameRu') or s.get('CompNameRu')} for s in stages]
 
 
 @app.get("/api/tournament/calculate")
-async def calculate_tournament_stats(comp_id: str, stage_name: str = "tournament"):
-    """Рассчитывает Standings и Шахматку результатов."""
-    success = run_stats_calculation(comp_id, stage_name)
-    if not success:
+def calculate_tournament_stats(comp_id: str = Query(...)):
+    """
+    Standings + шахматка в памяти. Имя этапа берём из API (не из пользовательского
+    ввода — исключаем XSS через эхо stage_name).
+    """
+    validate_id(comp_id, "ID этапа")
+
+    # Реальное имя этапа из CompIssue (ParentComp)
+    meta = get_json(f"Widget/CompIssue/{comp_id}", {'format': 'json', 'lang': 'ru'})
+    stage_name = 'tournament'
+    if meta:
+        pc = meta.get('ParentComp', {}) or {}
+        stage_name = pc.get('CompShortNameRu') or pc.get('CompNameRu') or 'tournament'
+
+    df_s, matrix = compute_standings(comp_id, stage_name)
+    if df_s is None:
         raise HTTPException(status_code=400, detail="Не удалось рассчитать таблицу турнира")
 
-    safe_name = stage_name.replace(" ", "_").replace("/", "-")
-    s_file = f"standings_{comp_id}_{safe_name}.csv"
-    c_file = f"crosstable_{comp_id}_{safe_name}.csv"
-
-    standings = []
     crosstable = {}
-
-    if os.path.exists(s_file):
-        df_s = pd.read_csv(s_file, encoding='utf-8-sig')
-        standings = df_s.fillna("").to_dict(orient="records")
-
-    if os.path.exists(c_file):
-        df_c = pd.read_csv(c_file, encoding='utf-8-sig', index_col=0)
+    if matrix is not None and not matrix.empty:
         crosstable = {
-            "teams": list(df_c.columns),
+            "teams": list(matrix.columns),
             "rows": [
                 {"team": idx, "scores": [str(v) if pd.notna(v) else "" for v in row.values]}
-                for idx, row in df_c.iterrows()
-            ]
+                for idx, row in matrix.iterrows()
+            ],
         }
 
     return {
         "status": "success",
         "comp_id": comp_id,
         "stage_name": stage_name,
-        "standings_file": s_file,
-        "crosstable_file": c_file,
-        "standings": standings,
-        "crosstable": crosstable
+        "safe_name": safe_filename(stage_name),
+        "standings": _df_records(df_s),
+        "crosstable": crosstable,
     }
 
 
-@app.get("/api/tournament/download/{comp_id}/{safe_name}/{kind}")
-async def download_tournament_csv(comp_id: str, safe_name: str, kind: str):
-    """Скачивание standings или crosstable."""
-    file_map = {
-        "standings": f"standings_{comp_id}_{safe_name}.csv",
-        "crosstable": f"crosstable_{comp_id}_{safe_name}.csv"
-    }
-    filename = file_map.get(kind)
-    if not filename or not os.path.exists(filename):
-        raise HTTPException(status_code=404, detail="Файл не найден")
-    return FileResponse(path=filename, filename=filename, media_type="text/csv")
+@app.get("/api/tournament/{comp_id}/download/{kind}")
+def download_tournament_csv(comp_id: str = Path(...), kind: str = Path(...)):
+    """CSV турнира в памяти: standings или crosstable."""
+    validate_id(comp_id, "ID этапа")
+    if kind not in ("standings", "crosstable"):
+        raise HTTPException(status_code=400, detail="Недопустимый тип файла")
+
+    meta = get_json(f"Widget/CompIssue/{comp_id}", {'format': 'json', 'lang': 'ru'})
+    stage_name = 'tournament'
+    if meta:
+        pc = meta.get('ParentComp', {}) or {}
+        stage_name = pc.get('CompShortNameRu') or pc.get('CompNameRu') or 'tournament'
+
+    df_s, matrix = compute_standings(comp_id, stage_name)
+    if df_s is None:
+        raise HTTPException(status_code=404, detail="Данных турнира нет")
+
+    safe_name = safe_filename(stage_name)
+    if kind == "standings":
+        return _csv_response(df_s, f"standings_{comp_id}_{safe_name}.csv")
+
+    # crosstable: индекс (названия команд) — первая колонка
+    buf = io.StringIO()
+    matrix.to_csv(buf, encoding='utf-8-sig')
+    return Response(
+        content=buf.getvalue().encode('utf-8-sig'),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="crosstable_{comp_id}_{safe_name}.csv"'}
+    )
 
 
-# Точка входа для локального запуска
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8000))

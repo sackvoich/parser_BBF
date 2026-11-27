@@ -1,10 +1,16 @@
-import requests
 import pandas as pd
-import json
 import sys
 
-# Глобальная функция-"презерватив" для защиты от NoneType
+from api_client import get_online, get_play_log_raw
+
+# Часовой пояс соревнований БФБ (Минск, UTC+3) — фиксированный,
+# чтобы время не «плыло» при деплое на серверы в UTC (Render).
+from datetime import timezone, timedelta
+MINSK_TZ = timezone(timedelta(hours=3))
+
+
 def safe_int(val):
+    """Безопасное приведение к int (защита от None и мусора)."""
     if val is None: return 0
     try:
         return int(val)
@@ -12,13 +18,14 @@ def safe_int(val):
         return 0
 
 
-def get_match_summary(game_id):
+def get_match_summary(game_id, data=None):
     """
     Извлекает общую информацию о матче (Match Header) из JSON-ответа GetOnline.
-    
+
     Args:
         game_id: ID матча
-        
+        data: уже загруженный JSON GetOnline (опционально, чтобы не качать дважды)
+
     Returns:
         dict с полями: tournament, datetime, location, spectators, score_final,
                        score_periods, referees, commissioner, team_a, team_b
@@ -26,33 +33,24 @@ def get_match_summary(game_id):
     """
     import re
     from datetime import datetime as dt
-    
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': 'https://belarus.russiabasket.ru/'
-    }
-    
-    url = f"https://org.infobasket.su/Widget/GetOnline/{game_id}?format=json&lang=ru"
-    
-    try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()
-        data = response.json()
-    except Exception as e:
-        print(f"[-] Ошибка при загрузке данных матча: {e}")
+
+    if data is None:
+        data = get_online(game_id)
+    if not data:
+        print(f"[-] Ошибка при загрузке данных матча {game_id}")
         return None
-    
+
     # === 1. Дата и время ===
-    online = data.get('Online', {})
-    
+    online = data.get('Online', {}) or {}
+
     def parse_ms_date(val):
-        """Конвертирует /Date(1234567890000)/ в читаемую дату"""
+        """Конвертирует /Date(1234567890000)/ в читаемую дату (время Минска, UTC+3)"""
         if not val:
             return None
         match = re.search(r'/Date\((-?\d+)\)/', str(val))
         if match:
             ts = int(match.group(1)) / 1000
-            return dt.fromtimestamp(ts)
+            return dt.fromtimestamp(ts, tz=MINSK_TZ)
         return None
     
     game_date_raw = online.get('GameDate', '')
@@ -166,12 +164,19 @@ def get_match_summary(game_id):
             periods_parts.append(f"{p_score_a}:{p_score_b}")
 
     # Если OnlinePeriods пуст, пробуем взять из GameTeams[].Periods
+    # ВАЖНО: ищем команды по TeamNumber, а не по порядку в массиве —
+    # иначе при перестановке команд API счёт по периодам отзеркалится.
     if not periods_parts:
-        game_teams = data.get('GameTeams', [])
-        if len(game_teams) >= 2:
-            periods_a = {p.get('Period'): p.get('Score') for p in game_teams[0].get('Periods', []) if p.get('Period')}
-            periods_b = {p.get('Period'): p.get('Score') for p in game_teams[1].get('Periods', []) if p.get('Period')}
-            
+        gt_a, gt_b = None, None
+        for gt in data.get('GameTeams', []) or []:
+            if gt.get('TeamNumber') == 1:
+                gt_a = gt
+            elif gt.get('TeamNumber') == 2:
+                gt_b = gt
+        if gt_a is not None and gt_b is not None:
+            periods_a = {p.get('Period'): p.get('Score') for p in gt_a.get('Periods', []) if p.get('Period')}
+            periods_b = {p.get('Period'): p.get('Score') for p in gt_b.get('Periods', []) if p.get('Period')}
+
             all_periods = sorted(set(periods_a.keys()) | set(periods_b.keys()))
             for p_num in all_periods:
                 s_a = periods_a.get(p_num, 0)
@@ -281,82 +286,158 @@ def safe_split_shots(val):
     except:
         return 0, 0
 
-def ultimate_match_parser(game_id):
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': 'https://belarus.russiabasket.ru/'
-    }
+def compute_match_tables(game_id, roster_data=None, log_raw=None):
+    """
+    Считает статистику матча и возвращает (player_df, team_df) В ПАМЯТИ.
+    Никакой записи/чтения с диска — сервер отдаёт JSON/CSV напрямую.
 
-    print(f"--- Вскрываем матч {game_id} ---")
-    online_url = f"https://org.infobasket.su/Widget/GetOnline/{game_id}?format=json&lang=ru"
-    log_url = f"https://org.infobasket.su/Api/GetOnlinePlays/{game_id}?last=0"
-
-    try:
-        r_roster = requests.get(online_url, headers=headers)
-        roster_data = r_roster.json()
-        r_log = requests.get(log_url, headers=headers)
-        log_raw = r_log.text.strip('"') if r_log.status_code == 200 else ""
-    except Exception as e:
-        print(f"Пиздец, сервер накрылся: {e}")
-        return
+    Args:
+        game_id: ID матча
+        roster_data: уже загруженный GetOnline JSON (опционально)
+        log_raw: уже загруженный текстовый лог (опционально)
+    """
+    if roster_data is None:
+        roster_data = get_online(game_id)
+    if not roster_data:
+        return None, None
+    if log_raw is None:
+        log_raw = get_play_log_raw(game_id)
 
     teams_map = {1: "Команда 1", 2: "Команда 2"}
-    for ot in roster_data.get('OnlineTeams', []):
-        if ot['TeamNumber'] > 0:
-            teams_map[ot['TeamNumber']] = (ot.get('TeamName2') or ot.get('TeamName1')).strip()
+    for ot in roster_data.get('OnlineTeams', []) or []:
+        if ot.get('TeamNumber', 0) > 0:
+            name = (ot.get('TeamName2') or ot.get('TeamName1') or '').strip()
+            if name:
+                teams_map[ot['TeamNumber']] = name
 
     events = [e.split(',') for e in log_raw.split(';') if e and len(e.split(',')) > 8]
 
     if events:
-        print("Лог на месте, считаю вручную...")
         player_df, team_df = parse_from_log(events, roster_data, teams_map)
     else:
-        print("Лога нет, высасываю готовую стату из архива...")
         player_df, team_df = parse_from_final_json(roster_data, teams_map)
+
+    return player_df, team_df
+
+
+def ultimate_match_parser(game_id):
+    """CLI-обёртка: считает таблицы и сохраняет CSV на диск (для командной строки)."""
+    print(f"--- Парсинг матча {game_id} ---")
+    player_df, team_df = compute_match_tables(game_id)
 
     if player_df is not None:
         player_df.to_csv(f"match_{game_id}_players.csv", index=False, encoding='utf-8-sig')
         team_df.to_csv(f"match_{game_id}_teams_total.csv", index=False, encoding='utf-8-sig')
-        print(f"--- УСПЕХ! match_{game_id}_players.csv и match_{game_id}_teams_total.csv ---")
+        print(f"--- Готово: match_{game_id}_players.csv и match_{game_id}_teams_total.csv ---")
+    else:
+        print(f"[-] Не удалось загрузить данные матча {game_id}")
 
 def parse_from_log(events, roster_data, teams_map):
-    participants = {}
-    # Собираем стартовую пятёрку из OnlineStarts (StartType == 1)
-    starters = set()
-    for start in roster_data.get('OnlineStarts', []):
-        if start.get('StartType') == 1:
-            starters.add(start['StartID'])
+    """
+    Реконструкция статистики из play-by-play лога.
 
-    for start in roster_data.get('OnlineStarts', []):
-        s_id = start['StartID']
-        if s_id == 0 or start['StartType'] == 4: continue
+    Исправлено:
+    - фильтрация удалённых событий (SysStatus == 0)
+    - сортировка по (период, время, PlayID)
+    - стартовая пятёрка = первые 5 вышедших на площадку каждой команды (тип 8),
+      а не весь ростер (StartType == 1 — это ВСЕ заявленные игроки)
+    - минуты считаются в сквозном времени матча (учёт периода),
+      незакрытые отрезки закрываются на границе периода и в конце матча
+    """
+    from api_client import parse_log_row
+    from game_math import period_length_ds
+
+    participants = {}
+    for start in roster_data.get('OnlineStarts', []) or []:
+        s_id = start.get('StartID')
+        if not s_id or start.get('StartType') == 4:  # 4 = судьи
+            continue
         participants[s_id] = {
-            'Name': (start['PersonName2'] or start['PersonName1']).strip(),
-            'No': start['DisplayNumber'],
-            'Team': teams_map.get(start['TeamNumber'], "Unknown"),
-            'TNum': start['TeamNumber'],
-            'Role': 'Игрок' if start['StartType'] == 1 else 'Тренер',
+            'Name': (start.get('PersonName2') or start.get('PersonName1') or '—').strip(),
+            'No': start.get('DisplayNumber', ''),
+            'Team': teams_map.get(start.get('TeamNumber'), "Unknown"),
+            'TNum': start.get('TeamNumber'),
+            'Role': 'Игрок' if start.get('StartType') == 1 else 'Тренер',
             'Stats': create_stats_obj(),
-            'IsStarter': s_id in starters,
-            'last_in': None
+            'IsStarter': False,
+            'last_in': None,   # сквозные децисекунды входа на площадку
         }
 
-    team_entities = {1: {'Name': 'КОМАНДА', 'Stats': create_stats_obj()}, 2: {'Name': 'КОМАНДА', 'Stats': create_stats_obj()}}
-    on_court, plays_history = {1: set(), 2: set()}, {}
+    team_entities = {1: {'Name': 'КОМАНДА', 'Stats': create_stats_obj()},
+                     2: {'Name': 'КОМАНДА', 'Stats': create_stats_obj()}}
+    on_court = {1: set(), 2: set()}
+    plays_history = {}
+    first_five = {1: [], 2: []}
 
+    # === Нормализация, фильтрация и сортировка событий ===
+    parsed = []
     for e in events:
-        p_id, _, _, time_ds, _, s_id, parent_id, type_id = map(lambda x: int(x) if x and x.strip('-').isdigit() else 0, e[:8])
-        t_num = participants[s_id]['TNum'] if s_id in participants else (s_id if s_id in [1, 2] else 0)
-        if t_num == 0: continue
+        ev = parse_log_row(e)
+        if ev is None or ev['SysStatus'] == 0:
+            continue  # удалённые секретарём события не считаем
+        parsed.append(ev)
+    parsed.sort(key=lambda x: (x['PlayPeriod'], x['PlaySecond'], x['PlayID']))
+
+    def abs_ds(period, time_ds):
+        """Сквозные децисекунды матча (четверть 6000 дс, овертайм 3000 дс)."""
+        if period <= 4:
+            return (period - 1) * 6000 + time_ds
+        return 24000 + (period - 5) * 3000 + time_ds
+
+    def close_stint(p, end_abs_ds):
+        """
+        Закрывает отрезок на площадке (замена, конец периода/матча).
+        last_in НЕ сбрасывает: если игрок остался на площадке через перерыв
+        (в логе нет явного выхода во 2-й четверти), отрезок продолжается.
+        """
+        if p['last_in'] is not None and end_abs_ds > p['last_in']:
+            p['Stats']['Secs'] += (end_abs_ds - p['last_in']) / 10
+            p['last_in'] = end_abs_ds
+
+    last_period = None
+    last_abs = 0
+
+    for ev in parsed:
+        period = ev['PlayPeriod']
+        time_ds = ev['PlaySecond']
+        s_id = ev['StartID']
+        parent_id = ev['ParentPlayID'] or 0
+        type_id = ev['PlayTypeID']
+        p_id = ev['PlayID']
+
+        # === Граница периода: фиксируем отыгранное время до конца периода.
+        # Игроки остаются «на площадке» (on_court не чистим) — перерыв не входит
+        # в игровое время, отрезок продолжится со старта нового периода. ===
+        if last_period is not None and period != last_period:
+            boundary = abs_ds(last_period, period_length_ds(last_period))
+            for tn in (1, 2):
+                for sid in on_court[tn]:
+                    close_stint(participants[sid], boundary)
+        last_period = period
+
+        cur_abs = abs_ds(period, time_ds)
+        last_abs = max(last_abs, cur_abs)
+
+        t_num = participants[s_id]['TNum'] if s_id in participants else (s_id if s_id in (1, 2) else 0)
+        if t_num == 0:
+            continue
         plays_history[p_id] = {'type': type_id, 'team': t_num}
         st = participants[s_id]['Stats'] if s_id in participants else team_entities[t_num]['Stats']
-        
-        if type_id == 8 and s_id in participants: on_court[t_num].add(s_id); participants[s_id]['last_in'] = time_ds
+
+        if type_id == 8 and s_id in participants:
+            # Выход на площадку
+            on_court[t_num].add(s_id)
+            participants[s_id]['last_in'] = cur_abs
+            # Реальная стартовая пятёрка: первые 5 уникальных вышедших за матч
+            if s_id not in first_five[t_num] and len(first_five[t_num]) < 5:
+                first_five[t_num].append(s_id)
+                participants[s_id]['IsStarter'] = True
         elif type_id == 9 and s_id in participants:
+            # Уход с площадки
             if s_id in on_court[t_num]:
                 on_court[t_num].remove(s_id)
-                if participants[s_id]['last_in'] is not None: st['Secs'] += (time_ds - participants[s_id]['last_in']) / 10
-        
+                close_stint(participants[s_id], cur_abs)
+
         if type_id == 1: st['Pts']+=1; st['FTM']+=1; st['FTA']+=1; update_pm(on_court, 1, t_num, participants)
         elif type_id == 2: st['Pts']+=2; st['2PM']+=1; st['2PA']+=1; update_pm(on_court, 2, t_num, participants)
         elif type_id == 3: st['Pts']+=3; st['3PM']+=1; st['3PA']+=1; update_pm(on_court, 3, t_num, participants)
@@ -372,6 +453,19 @@ def parse_from_log(events, roster_data, teams_map):
         elif type_id in [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 47]: st['TOV']+=1
         elif 40 <= type_id <= 46: st['PF']+=1
         elif 50 <= type_id <= 54: st['FC']+=1
+
+    # === Конец матча: закрываем незакрытые отрезки (доиграл до сирены) ===
+    if last_period is not None:
+        # Для LIVE берём максимум из последнего события и конца периода не берём —
+        # матч ещё идёт; для завершённых закрываем по последнему событию.
+        game_status = roster_data.get('GameStatus', 0)
+        if game_status == 1:
+            end_abs = abs_ds(last_period, period_length_ds(last_period))
+        else:
+            end_abs = last_abs
+        for tn in (1, 2):
+            for sid in list(on_court[tn]):
+                close_stint(participants[sid], end_abs)
 
     p_rows = [format_row(p, p['Name'], p['Role'], p['Team'], p['No'], p.get('IsStarter', False)) for p in participants.values()]
     t_rows = []

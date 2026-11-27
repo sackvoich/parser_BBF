@@ -39,7 +39,9 @@ ${workspaceFolder}/
 .DS_Store
 Thumbs.db
 
-# Generated data)
+# Generated data (CLI-выгрузки; сервер генерирует CSV в памяти)
 *.csv
 *.png
+
+# Документация API (PDF-оригинал не коммитим)
 *.pdf

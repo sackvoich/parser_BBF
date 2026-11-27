@@ -573,6 +573,19 @@ body {
   margin-top: 1rem;
 }
 
+/* Сетка графиков: на мобилках не вылезает за экран (min(100%, 400px)) */
+.charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+  gap: 1.5rem;
+}
+
+@media (max-width: 480px) {
+  .chart-container {
+    height: 280px;
+  }
+}
+
 /* ====================================================
    SPINNER & LOADING
 ==================================================== */

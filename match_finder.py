@@ -1,29 +1,18 @@
-import requests
 import pandas as pd
 from datetime import datetime
 
+from api_client import get_json
+
+
 def find_recent_matches(comp_id, days_back=14, days_forward=14):
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': 'https://belarus.russiabasket.ru/'
-    }
-
-    # Параметры from и to позволяют серверу самому отфильтровать даты
-    # Формат: today-N или today+N
-    url = f"https://org.infobasket.su/Comp/GetCalendarCarousel/?comps={comp_id}&from=today-{days_back}&to=today+{days_forward}&format=json&lang=ru"
-
     print(f"--- Сканирую календарь (период: -{days_back} / +{days_forward} дней) ---")
-    
-    try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()
-        games = response.json()
-    except Exception as e:
-        print(f"[-] Не удалось достучаться до календаря: {e}")
-        return
 
-    if not games:
-        print("[-] В этом диапазоне матчей не найдено. Либо лига вымерла, либо ID не тот.")
+    games = get_json(
+        "Comp/GetCalendarCarousel/",
+        {'comps': comp_id, 'from': f'today-{days_back}', 'to': f'today+{days_forward}', 'format': 'json', 'lang': 'ru'}
+    )
+    if not isinstance(games, list) or not games:
+        print("[-] В этом диапазоне матчей не найдено. Проверьте ID турнира.")
         return
 
     match_list = []

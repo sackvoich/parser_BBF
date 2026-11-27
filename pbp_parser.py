@@ -5,18 +5,12 @@
     match_<ID>_info.csv  — основная информация (счёт, периоды, место, зрители, судьи)
     match_<ID>_pbp.csv   — полный протокол событий play-by-play
 """
-import requests
 import pandas as pd
 import sys
 
 from match_parser import get_match_summary
-
-BASE_URL = "https://org.infobasket.su"
-
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer': 'https://belarus.russiabasket.ru/'
-}
+from api_client import get_online, get_play_log_rows
+from game_math import period_length_ds
 
 # === Игровые типы событий (PlayTypeID) ===
 
@@ -71,8 +65,7 @@ def _remaining_time(period, ds):
     Конвертирует прошедшие децисекунды периода в оставшееся время MM:SS.
     Четверти — 10 минут (6000 дс), овертаймы — 5 минут (3000 дс).
     """
-    length = 6000 if period <= 4 else 3000
-    rem = max(0, length - _safe_int(ds))
+    rem = max(0, period_length_ds(period) - _safe_int(ds))
     return f"{rem // 600:02d}:{(rem % 600) // 10:02d}"
 
 
@@ -93,7 +86,7 @@ def _describe(type_id, ev, participants, play_team):
     if type_id == 23:
         return "Тайм-аут"
     if type_id == 25:
-        return "Переда (ассист)"
+        return "Передача (ассист)"
     if type_id == 26:
         return "Перехват"
     if type_id == 27:
@@ -119,33 +112,15 @@ def _describe(type_id, ev, participants, play_team):
 def _fetch_events(game_id, data):
     """
     Достаёт события матча: сначала из OnlinePlays JSON,
-    при пустоте — из запасного текстового лога Api/GetOnlinePlays.
+    при пустоте — из запасного текстового лога (через общий кэширующий клиент).
     """
     events = list(data.get('OnlinePlays', []) or [])
     if events:
         return events
-
-    log_url = f"{BASE_URL}/Api/GetOnlinePlays/{game_id}?last=0"
-    try:
-        log_raw = requests.get(log_url, headers=HEADERS, timeout=30).text.strip('"')
-        for e in log_raw.split(';'):
-            r = e.split(',')
-            if len(r) > 8:
-                events.append({
-                    'PlayID': _safe_int(r[0]),
-                    'PlayPeriod': _safe_int(r[2]),
-                    'PlaySecond': _safe_int(r[3]),
-                    'StartID': _safe_int(r[5]),
-                    'ParentPlayID': _safe_int(r[6]) or None,
-                    'PlayTypeID': _safe_int(r[7]),
-                    'SysStatus': _safe_int(r[11]),
-                })
-    except Exception:
-        pass
-    return events
+    return get_play_log_rows(game_id)
 
 
-def parse_play_by_play(game_id, include_markers=False, verbose=True):
+def parse_play_by_play(game_id, include_markers=False, verbose=True, data=None):
     """
     Строит полный протокол событий матча (play-by-play).
 
@@ -153,6 +128,7 @@ def parse_play_by_play(game_id, include_markers=False, verbose=True):
         game_id: ID матча
         include_markers: показывать служебные маркерные события
         verbose: печатать прогресс в консоль
+        data: уже загруженный GetOnline JSON (опционально)
 
     Returns:
         pd.DataFrame с колонками:
@@ -162,12 +138,11 @@ def parse_play_by_play(game_id, include_markers=False, verbose=True):
     if verbose:
         print(f"--- Play-by-play протокол матча {game_id} ---")
 
-    online_url = f"{BASE_URL}/Widget/GetOnline/{game_id}?format=json&lang=ru"
-    try:
-        data = requests.get(online_url, headers=HEADERS, timeout=30).json()
-    except Exception as e:
+    if data is None:
+        data = get_online(game_id)
+    if not data:
         if verbose:
-            print(f"[-] Ошибка загрузки матча: {e}")
+            print(f"[-] Ошибка загрузки матча {game_id}")
         return None
 
     # Названия команд
