@@ -91,14 +91,49 @@ def _df_records(df):
     return df.fillna("").to_dict(orient="records")
 
 
-def _csv_response(df: pd.DataFrame, filename: str) -> Response:
+_TRANSLIT = {
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
+    'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+    'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+    'ф': 'f', 'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'sch',
+    'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya',
+}
+
+
+def _translit(text: str) -> str:
+    """Кириллица -> латиница (для ASCII-fallback имени файла)."""
+    out = []
+    for ch in text:
+        low = ch.lower()
+        if low in _TRANSLIT:
+            tr = _TRANSLIT[low]
+            out.append(tr.capitalize() if ch.isupper() and tr else tr)
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
+def _content_disposition(filename: str) -> str:
+    """
+    Content-Disposition по RFC 5987: HTTP-заголовки кодируются latin-1,
+    кириллица в filename роняет Response с UnicodeEncodeError (500).
+    Отдаём транслитерированный ASCII-fallback + filename*=UTF-8''<percent-encoded>
+    (браузеры возьмут полное имя из filename*).
+    """
+    from urllib.parse import quote
+    ascii_fallback = _translit(filename).encode('ascii', 'ignore').decode('ascii') or 'download.csv'
+    encoded = quote(filename, safe='')
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
+def _csv_response(df: pd.DataFrame, filename: str, index: bool = False) -> Response:
     """CSV в памяти (utf-8-sig для Excel) — без записи на диск."""
     buf = io.StringIO()
-    df.to_csv(buf, index=False, encoding='utf-8-sig')
+    df.to_csv(buf, index=index)
     return Response(
         content=buf.getvalue().encode('utf-8-sig'),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+        headers={"Content-Disposition": _content_disposition(filename)}
     )
 
 
@@ -496,13 +531,7 @@ def download_tournament_csv(comp_id: str = Path(...), kind: str = Path(...)):
         return _csv_response(df_s, f"standings_{comp_id}_{safe_name}.csv")
 
     # crosstable: индекс (названия команд) — первая колонка
-    buf = io.StringIO()
-    matrix.to_csv(buf, encoding='utf-8-sig')
-    return Response(
-        content=buf.getvalue().encode('utf-8-sig'),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="crosstable_{comp_id}_{safe_name}.csv"'}
-    )
+    return _csv_response(matrix, f"crosstable_{comp_id}_{safe_name}.csv", index=True)
 
 
 if __name__ == "__main__":
