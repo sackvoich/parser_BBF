@@ -148,3 +148,59 @@ def invalidate_game(game_id):
     with _cache_lock:
         _cache.pop(f"online:{game_id}", None)
         _cache.pop(f"log:{game_id}", None)
+
+
+# ==========================================
+# УЧАСТНИКИ МАТЧА: роли и тренеры
+# ==========================================
+# PosID в OnlineStarts для тренеров (StartType == 3)
+POS_HEAD_COACH = 1000
+POS_ASSISTANT_COACH = 1001
+
+
+def start_role(start):
+    """
+    Роль участника протокола по записи OnlineStarts.
+    StartType 1 — игрок; StartType 3 — тренер (главный или ассистент по PosID).
+    """
+    st = start.get('StartType')
+    if st == 1:
+        return 'Игрок'
+    if st == 3:
+        pos = start.get('PosID')
+        if pos == POS_HEAD_COACH:
+            return 'Главный тренер'
+        if pos == POS_ASSISTANT_COACH:
+            return 'Ассистент тренера'
+        return 'Тренер'
+    return 'Тренер'
+
+
+def _display_no(start):
+    try:
+        return int(start.get('DisplayNumber') or 0)
+    except (ValueError, TypeError):
+        return 0
+
+
+def coaches_by_team(roster_data):
+    """
+    Тренеры каждой команды из OnlineStarts: {TeamNumber: [start, ...]}.
+    Главный тренер (PosID 1000) — первым, остальные по порядковому номеру.
+
+    ВАЖНО: GameTeams[].Coach из API НЕ используется как источник главного тренера —
+    там часто возвращается ассистент (PosID 1001).
+    """
+    result = {}
+    for s in roster_data.get('OnlineStarts', []) or []:
+        if s.get('StartType') != 3 or not s.get('StartID'):
+            continue
+        result.setdefault(s.get('TeamNumber'), []).append(s)
+
+    for tn, lst in result.items():
+        lst.sort(key=lambda s: (
+            0 if s.get('PosID') == POS_HEAD_COACH else 1,
+            _display_no(s),
+            s.get('StartID') or 0,
+        ))
+    return result

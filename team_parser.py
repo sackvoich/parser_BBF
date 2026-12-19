@@ -148,10 +148,16 @@ def build_coaches_df(roster):
     Columns: Роль, №, Имя, Должность, Дата рождения, Возраст, Гражданство, Статус
     """
     rows = []
-    for c in roster.get('Coaches', []) or []:
+    # Главный тренер — первым (по должности, не по порядку API)
+    coaches = sorted(
+        roster.get('Coaches', []) or [],
+        key=lambda c: (0 if 'главн' in str(c.get('Post', '')).lower() else 1,
+                       str(c.get('DisplayNumber') or '')),
+    )
+    for c in coaches:
         info = c.get('PersonInfo', {})
         rows.append({
-            'Роль': 'Тренер',
+            'Роль': 'Главный тренер' if 'главн' in str(c.get('Post', '')).lower() else 'Тренер',
             '№': _fmt(c.get('DisplayNumber')),
             'Имя': _person_name(info),
             'Должность': _fmt(c.get('Post')),

@@ -1,7 +1,7 @@
 import pandas as pd
 import sys
 
-from api_client import get_online, get_play_log_raw
+from api_client import get_online, get_play_log_raw, start_role, coaches_by_team
 
 # Часовой пояс соревнований БФБ (Минск, UTC+3) — фиксированный,
 # чтобы время не «плыло» при деплое на серверы в UTC (Render).
@@ -357,7 +357,7 @@ def parse_from_log(events, roster_data, teams_map):
             'No': start.get('DisplayNumber', ''),
             'Team': teams_map.get(start.get('TeamNumber'), "Unknown"),
             'TNum': start.get('TeamNumber'),
-            'Role': 'Игрок' if start.get('StartType') == 1 else 'Тренер',
+            'Role': start_role(start),
             'Stats': create_stats_obj(),
             'IsStarter': False,
             'last_in': None,   # сквозные децисекунды входа на площадку
@@ -478,16 +478,34 @@ def parse_from_log(events, roster_data, teams_map):
     return pd.DataFrame(p_rows), pd.DataFrame(t_rows)
 
 def parse_from_final_json(data, teams_map):
+    """
+    Архивный режим: статистика из GameTeams.
+
+    Тренеры берутся из OnlineStarts (все тренеры команды, главный — первым).
+    GameTeams[].Coach используется ТОЛЬКО как запасной вариант, если в
+    OnlineStarts тренеров нет: API там часто отдаёт ассистента вместо главного.
+    """
     p_res, t_res = [], []
     game_teams = data.get('GameTeams', [])
     if not game_teams: return None, None
 
+    coaches = coaches_by_team(data)
+
     for gt in game_teams:
-        t_name = gt.get('TeamName', {}).get('CompTeamShortNameRu', 'Unknown')
+        t_name = (gt.get('TeamName', {}).get('CompTeamShortNameRu') or 'Unknown').strip()
         for p in gt.get('Players', []):
             p_res.append(map_final_json_row(p, t_name, 'Игрок'))
-        c = gt.get('Coach', {})
-        if c.get('PersonID'): p_res.append(map_final_json_row(c, t_name, 'Тренер'))
+
+        team_coaches = coaches.get(gt.get('TeamNumber'), [])
+        if team_coaches:
+            for s in team_coaches:
+                name = (s.get('PersonName2') or s.get('PersonName1') or '—').strip()
+                p_res.append(format_row({'Stats': create_stats_obj()}, name, start_role(s), t_name,
+                                        s.get('DisplayNumber', ''), False))
+        else:
+            c = gt.get('Coach', {})
+            if c.get('PersonID'):
+                p_res.append(map_final_json_row(c, t_name, 'Тренер'))
         
         # Команда ИТОГО (Safe access)
         t_res.append({

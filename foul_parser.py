@@ -1,7 +1,7 @@
 import pandas as pd
 import sys
 
-from api_client import get_online, get_play_log_rows
+from api_client import get_online, get_play_log_rows, start_role
 from game_math import period_length_ds
 
 # Типы фолов
@@ -54,7 +54,7 @@ def parse_fouls(game_id, verbose=True, data=None):
             'Name': (s.get('PersonName2') or s.get('PersonName1') or "—").strip(),
             'Team': teams.get(s.get('TeamNumber'), "—"),
             'No': s.get('DisplayNumber', ''),
-            'Role': 'Игрок' if s.get('StartType') == 1 else 'Тренер'
+            'Role': start_role(s)
         }
 
     # События: сначала из JSON (архив), иначе из текстового лога (LIVE)

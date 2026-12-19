@@ -128,6 +128,66 @@ check("Минуты через границу периода = 03:00", p6["Ми�
 # Игрок 1: 9 минут = 09:00
 check("Минуты игрока1 = 09:00", p1["Мин"] == "09:00", str(p1["Мин"]))
 
+# === 4b. Тренеры: главный (PosID 1000), а не ассистент из GameTeams.Coach ===
+from match_parser import parse_from_final_json
+from api_client import coaches_by_team, start_role
+
+archive_roster = {
+    "OnlineStarts": [
+        # команда 1: главный первым, ассистенты следом
+        {"StartID": 21, "StartType": 3, "TeamNumber": 1, "PosID": 1000, "DisplayNumber": "1",
+         "PersonName2": "Кривонос Андрей", "PersonName1": "Krivonos"},
+        {"StartID": 22, "StartType": 3, "TeamNumber": 1, "PosID": 1001, "DisplayNumber": "2",
+         "PersonName2": "Пастухов Денис", "PersonName1": "Pastukhov"},
+        {"StartID": 23, "StartType": 3, "TeamNumber": 1, "PosID": 1001, "DisplayNumber": "3",
+         "PersonName2": "Гуляев Александр", "PersonName1": "Gulyaev"},
+        # команда 2: главный стоит ПОСЛЕДНИМ — сортировка должна поставить его первым
+        {"StartID": 41, "StartType": 3, "TeamNumber": 2, "PosID": 1001, "DisplayNumber": "2",
+         "PersonName2": "Черняк Юрий", "PersonName1": "Chernyak"},
+        {"StartID": 40, "StartType": 3, "TeamNumber": 2, "PosID": 1000, "DisplayNumber": "1",
+         "PersonName2": "Кузьмин Дмитрий", "PersonName1": "Kuzmin"},
+    ],
+    "GameTeams": [
+        # API отдаёт ассистента в Coach — его НЕ берём, если в OnlineStarts есть тренеры
+        {"TeamNumber": 1, "TeamName": {"CompTeamShortNameRu": "Борисфен"}, "Players": [],
+         "Coach": {"PersonID": 394715, "LastNameRu": "Пастухов", "FirstNameRu": "Денис", "PosID": 1001}},
+        {"TeamNumber": 2, "TeamName": {"CompTeamShortNameRu": "Гродно-93"}, "Players": [],
+         "Coach": {"PersonID": 353659, "LastNameRu": "Черняк", "FirstNameRu": "Юрий", "PosID": 1001}},
+    ],
+}
+
+check("coaches_by_team: главный первым (команда 1)",
+      coaches_by_team(archive_roster)[1][0]["PersonName2"] == "Кривонос Андрей")
+check("coaches_by_team: главный первым (команда 2, несмотря на порядок)",
+      coaches_by_team(archive_roster)[2][0]["PersonName2"] == "Кузьмин Дмитрий")
+check("start_role: PosID 1000 -> Главный тренер",
+      start_role({"StartType": 3, "PosID": 1000}) == "Главный тренер")
+check("start_role: PosID 1001 -> Ассистент тренера",
+      start_role({"StartType": 3, "PosID": 1001}) == "Ассистент тренера")
+check("start_role: StartType 1 -> Игрок", start_role({"StartType": 1}) == "Игрок")
+
+arch_players, arch_teams = parse_from_final_json(archive_roster, {1: "Борисфен", 2: "Гродно-93"})
+coach_rows = arch_players[arch_players["Роль"].str.contains("тренер", case=False)]
+c1 = coach_rows[coach_rows["Команда"] == "Борисфен"]
+c2 = coach_rows[coach_rows["Команда"] == "Гродно-93"]
+check("Протокол: у команды 1 главный тренер Кривонос, не ассистент Пастухов",
+      c1.iloc[0]["Имя"] == "Кривонос Андрей" and c1.iloc[0]["Роль"] == "Главный тренер",
+      str(c1[["Имя", "Роль"]].values.tolist()))
+check("Протокол: у команды 2 главный тренер Кузьмин, не Черняк",
+      c2.iloc[0]["Имя"] == "Кузьмин Дмитрий", str(c2[["Имя", "Роль"]].values.tolist()))
+check("Протокол: все тренеры из OnlineStarts попали в таблицу (3 + 2 = 5)",
+      len(coach_rows) == 5, f"получено {len(coach_rows)}")
+
+# Запасной путь: если в OnlineStarts тренеров нет — берём GameTeams.Coach
+fallback_roster = {"OnlineStarts": [], "GameTeams": archive_roster["GameTeams"]}
+fb_players, _ = parse_from_final_json(fallback_roster, {1: "Борисфен", 2: "Гродно-93"})
+check("Fallback на GameTeams.Coach, если OnlineStarts тренеров не содержит",
+      len(fb_players[fb_players["Роль"] == "Тренер"]) == 2)
+
+# Шапка: Тренер в лог-пути получает роль по PosID
+check("parse_from_log: роль тренера по PosID (главный)",
+      start_role({"StartType": 3, "PosID": 1000}) == "Главный тренер")
+
 # === 5. Сортировка матчей внутри дня по времени ===
 from comp_discovery import game_sort_key
 from datetime import date

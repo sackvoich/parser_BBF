@@ -9,7 +9,7 @@ import pandas as pd
 import sys
 
 from match_parser import get_match_summary
-from api_client import get_online, get_play_log_rows
+from api_client import get_online, get_play_log_rows, start_role
 from game_math import period_length_ds
 
 # === Игровые типы событий (PlayTypeID) ===
@@ -164,7 +164,7 @@ def parse_play_by_play(game_id, include_markers=False, verbose=True, data=None):
             'Team': teams_map.get(s.get('TeamNumber'), '—'),
             'TNum': s.get('TeamNumber'),
             'No': s.get('DisplayNumber', ''),
-            'Role': 'Игрок' if s.get('StartType') == 1 else 'Тренер',
+            'Role': start_role(s),
         }
 
     events = _fetch_events(game_id, data)
