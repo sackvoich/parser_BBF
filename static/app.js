@@ -34,7 +34,9 @@ async function fetchJson(url, options = {}) {
   try { data = await res.json(); } catch (_) { /* не-JSON ответ */ }
   if (!res.ok) {
     const detail = data && data.detail ? data.detail : `HTTP ${res.status}`;
-    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    const err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -380,6 +382,17 @@ async function loadMatchDetails(gameId) {
   } catch (err) {
     if (err.name === 'AbortError') return;
     if (state.matchAbort !== controller) return;
+    if (err.status === 425) {
+      // Протокол ещё не выгружен федерацией — даём понятное состояние и повтор
+      container.innerHTML = `
+        <div class="card" style="border-color: var(--accent-amber); text-align:center; padding:2rem;">
+          <h3 style="margin-bottom:0.5rem;">⏳ Протокол ещё не выгружен</h3>
+          <p style="color:var(--text-muted); margin-bottom:1rem;">${escapeHtml(err.message)}</p>
+          <button class="btn btn-primary" id="btn-match-retry">🔄 Обновить</button>
+        </div>`;
+      document.getElementById('btn-match-retry')?.addEventListener('click', () => loadMatchDetails(gameId));
+      return;
+    }
     container.innerHTML = errorCard(`Ошибка при обработке матча: ${err.message}`);
   }
 }

@@ -1,7 +1,7 @@
 import pandas as pd
 import sys
 
-from api_client import get_online, get_play_log_raw, start_role, coaches_by_team
+from api_client import get_online, get_play_log_raw, start_role, match_head_coach
 
 # Часовой пояс соревнований БФБ (Минск, UTC+3) — фиксированный,
 # чтобы время не «плыло» при деплое на серверы в UTC (Render).
@@ -467,7 +467,10 @@ def parse_from_log(events, roster_data, teams_map):
             for sid in list(on_court[tn]):
                 close_stint(participants[sid], end_abs)
 
-    p_rows = [format_row(p, p['Name'], p['Role'], p['Team'], p['No'], p.get('IsStarter', False)) for p in participants.values()]
+    # На протоколе — игроки и главный тренер. Ассистенты участвуют в расчёте
+    # командных итогов (их фолы/события), но в таблицу не выводятся.
+    p_rows = [format_row(p, p['Name'], p['Role'], p['Team'], p['No'], p.get('IsStarter', False))
+              for p in participants.values() if p['Role'] != 'Ассистент тренера']
     t_rows = []
     for tn in [1, 2]:
         team_p_stats = [p['Stats'] for p in participants.values() if p['TNum'] == tn]
@@ -481,31 +484,26 @@ def parse_from_final_json(data, teams_map):
     """
     Архивный режим: статистика из GameTeams.
 
-    Тренеры берутся из OnlineStarts (все тренеры команды, главный — первым).
-    GameTeams[].Coach используется ТОЛЬКО как запасной вариант, если в
-    OnlineStarts тренеров нет: API там часто отдаёт ассистента вместо главного.
+    Тренер в таблице протокола — главный тренер ЭТОГО матча (OnlineStarts,
+    PosID 1000), ровно то, что подписано на официальном протоколе сайта.
+    Ассистенты на протоколе не выводятся. Если главный тренер не назначен —
+    строки тренера нет (как на сайте).
+    GameTeams[].Coach НЕ используется: это сезонный тренер команды.
     """
     p_res, t_res = [], []
     game_teams = data.get('GameTeams', [])
     if not game_teams: return None, None
-
-    coaches = coaches_by_team(data)
 
     for gt in game_teams:
         t_name = (gt.get('TeamName', {}).get('CompTeamShortNameRu') or 'Unknown').strip()
         for p in gt.get('Players', []):
             p_res.append(map_final_json_row(p, t_name, 'Игрок'))
 
-        team_coaches = coaches.get(gt.get('TeamNumber'), [])
-        if team_coaches:
-            for s in team_coaches:
-                name = (s.get('PersonName2') or s.get('PersonName1') or '—').strip()
-                p_res.append(format_row({'Stats': create_stats_obj()}, name, start_role(s), t_name,
-                                        s.get('DisplayNumber', ''), False))
-        else:
-            c = gt.get('Coach', {})
-            if c.get('PersonID'):
-                p_res.append(map_final_json_row(c, t_name, 'Тренер'))
+        head = match_head_coach(data, gt.get('TeamNumber'))
+        if head:
+            name = (head.get('PersonName2') or head.get('PersonName1') or '—').strip()
+            p_res.append(format_row({'Stats': create_stats_obj()}, name, start_role(head), t_name,
+                                    head.get('DisplayNumber', ''), False))
         
         # Команда ИТОГО (Safe access)
         t_res.append({

@@ -130,7 +130,7 @@ check("Минуты игрока1 = 09:00", p1["Мин"] == "09:00", str(p1["М�
 
 # === 4b. Тренеры: главный (PosID 1000), а не ассистент из GameTeams.Coach ===
 from match_parser import parse_from_final_json
-from api_client import coaches_by_team, start_role
+from api_client import match_head_coach, start_role
 
 archive_roster = {
     "OnlineStarts": [
@@ -156,37 +156,88 @@ archive_roster = {
     ],
 }
 
-check("coaches_by_team: главный первым (команда 1)",
-      coaches_by_team(archive_roster)[1][0]["PersonName2"] == "Кривонос Андрей")
-check("coaches_by_team: главный первым (команда 2, несмотря на порядок)",
-      coaches_by_team(archive_roster)[2][0]["PersonName2"] == "Кузьмин Дмитрий")
-check("start_role: PosID 1000 -> Главный тренер",
-      start_role({"StartType": 3, "PosID": 1000}) == "Главный тренер")
+check("match_head_coach: команда 1 -> Кривонос (PosID 1000)",
+      match_head_coach(archive_roster, 1)["PersonName2"] == "Кривонос Андрей")
+check("match_head_coach: команда 2 -> Кузьмин, даже если стоит не первым",
+      match_head_coach(archive_roster, 2)["PersonName2"] == "Кузьмин Дмитрий")
+check("start_role: PosID 1000 -> Тренер (как на протоколе сайта)",
+      start_role({"StartType": 3, "PosID": 1000}) == "Тренер")
 check("start_role: PosID 1001 -> Ассистент тренера",
       start_role({"StartType": 3, "PosID": 1001}) == "Ассистент тренера")
 check("start_role: StartType 1 -> Игрок", start_role({"StartType": 1}) == "Игрок")
 
 arch_players, arch_teams = parse_from_final_json(archive_roster, {1: "Борисфен", 2: "Гродно-93"})
-coach_rows = arch_players[arch_players["Роль"].str.contains("тренер", case=False)]
+coach_rows = arch_players[arch_players["Роль"] != "Игрок"]
+check("Протокол: ровно один тренер на команду (ассистенты не выводятся)",
+      len(coach_rows) == 2, str(coach_rows[["Команда", "Имя", "Роль"]].values.tolist()))
 c1 = coach_rows[coach_rows["Команда"] == "Борисфен"]
 c2 = coach_rows[coach_rows["Команда"] == "Гродно-93"]
-check("Протокол: у команды 1 главный тренер Кривонос, не ассистент Пастухов",
-      c1.iloc[0]["Имя"] == "Кривонос Андрей" and c1.iloc[0]["Роль"] == "Главный тренер",
+check("Протокол: команда 1 — Кривонос, не ассистент Пастухов (и не сезонный Пастухов из GameTeams)",
+      len(c1) == 1 and c1.iloc[0]["Имя"] == "Кривонос Андрей" and c1.iloc[0]["Роль"] == "Тренер",
       str(c1[["Имя", "Роль"]].values.tolist()))
-check("Протокол: у команды 2 главный тренер Кузьмин, не Черняк",
-      c2.iloc[0]["Имя"] == "Кузьмин Дмитрий", str(c2[["Имя", "Роль"]].values.tolist()))
-check("Протокол: все тренеры из OnlineStarts попали в таблицу (3 + 2 = 5)",
-      len(coach_rows) == 5, f"получено {len(coach_rows)}")
+check("Протокол: команда 2 — Кузьмин, не Черняк",
+      len(c2) == 1 and c2.iloc[0]["Имя"] == "Кузьмин Дмитрий", str(c2[["Имя", "Роль"]].values.tolist()))
 
-# Запасной путь: если в OnlineStarts тренеров нет — берём GameTeams.Coach
-fallback_roster = {"OnlineStarts": [], "GameTeams": archive_roster["GameTeams"]}
-fb_players, _ = parse_from_final_json(fallback_roster, {1: "Борисфен", 2: "Гродно-93"})
-check("Fallback на GameTeams.Coach, если OnlineStarts тренеров не содержит",
-      len(fb_players[fb_players["Роль"] == "Тренер"]) == 2)
+# Нет главного тренера в протоколе -> строки тренера нет (как на сайте), GameTeams.Coach не подставляется
+no_head = {
+    "OnlineStarts": [s for s in archive_roster["OnlineStarts"] if not (s["TeamNumber"] == 2 and s["PosID"] == 1000)],
+    "GameTeams": archive_roster["GameTeams"],
+}
+nh_players, _ = parse_from_final_json(no_head, {1: "Борисфен", 2: "Гродно-93"})
+check("Нет PosID 1000 у команды 2 -> тренера в протоколе нет, Черняк из GameTeams не подставлен",
+      len(nh_players[(nh_players["Команда"] == "Гродно-93") & (nh_players["Роль"] != "Игрок")]) == 0)
 
-# Шапка: Тренер в лог-пути получает роль по PosID
-check("parse_from_log: роль тренера по PosID (главный)",
-      start_role({"StartType": 3, "PosID": 1000}) == "Главный тренер")
+# === 4c. Полнота протокола и TTL кэша ===
+from api_client import protocol_status, online_ttl, TTL_FINISHED, TTL_INCOMPLETE, TTL_LIVE, fetch_online_state
+import api_client as _ac
+
+def _roster_entries(tn, n_players, head=True):
+    out = [{"StartType": 1, "TeamNumber": tn, "StartID": 100 * tn + i} for i in range(n_players)]
+    if head:
+        out.append({"StartType": 3, "TeamNumber": tn, "PosID": 1000, "StartID": 900 + tn})
+    return out
+
+full = {"GameStatus": 1, "OnlineStarts": _roster_entries(1, 12) + _roster_entries(2, 11)}
+half = {"GameStatus": 1, "OnlineStarts": _roster_entries(1, 12, head=False) + _roster_entries(2, 2)}
+live = {"GameStatus": 2, "OnlineStarts": _roster_entries(1, 12) + _roster_entries(2, 11)}
+
+check("protocol_status: полный протокол — complete", protocol_status(full)["complete"])
+check("protocol_status: без главного тренера / мало игроков — не complete",
+      not protocol_status(half)["complete"])
+check("TTL: завершённый полный протокол — сутки", online_ttl(full) == TTL_FINISHED)
+check("TTL: завершённый неполный протокол — короткий (60 с)", online_ttl(half) == TTL_INCOMPLETE)
+check("TTL: LIVE — 20 с", online_ttl(live) == TTL_LIVE)
+
+class _FakeResp:
+    def __init__(self, body, status=200):
+        self._body = body
+        self.status_code = status
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError("http")
+    def json(self):
+        return self._body
+
+_orig_get = _ac._session.get
+_ac._session.get = lambda *a, **k: _FakeResp("BadRequest")
+try:
+    st, dat = fetch_online_state("999000001", force_refresh=True)
+    check("Протокол не выгружен (BadRequest) -> state not_uploaded, без кэша",
+          st == "not_uploaded" and dat is None)
+    st2, _ = fetch_online_state("999000001")
+    check("Повторный вызов снова ходит в API (не закэшировано)", st2 == "not_uploaded")
+finally:
+    _ac._session.get = _orig_get
+
+# === 4d. parse_from_log: ассистент не попадает в таблицу протокола ===
+log_roster = {"GameStatus": 1, "OnlineStarts": [
+    {"StartID": 1, "StartType": 1, "TeamNumber": 1, "PosID": 0, "PersonName2": "Игрок1", "DisplayNumber": "1"},
+    {"StartID": 50, "StartType": 3, "TeamNumber": 1, "PosID": 1000, "PersonName2": "Главный", "DisplayNumber": "1"},
+    {"StartID": 51, "StartType": 3, "TeamNumber": 1, "PosID": 1001, "PersonName2": "Ассистент", "DisplayNumber": "2"},
+]}
+lp, _ = parse_from_log([], log_roster, {1: "T1", 2: "T2"})
+check("parse_from_log: тренер Главный в таблице", (lp["Имя"] == "Главный").any())
+check("parse_from_log: ассистент не выводится в таблицу протокола", not (lp["Имя"] == "Ассистент").any())
 
 # === 5. Сортировка матчей внутри дня по времени ===
 from comp_discovery import game_sort_key

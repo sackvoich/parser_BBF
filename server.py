@@ -24,7 +24,7 @@ from fastapi.requests import Request
 from fastapi.middleware.cors import CORSMiddleware
 import os
 
-from api_client import get_online, get_json, invalidate_game
+from api_client import get_online, get_json, invalidate_game, fetch_online_state
 from match_parser import get_match_summary, compute_match_tables
 from foul_parser import parse_fouls
 from pbp_parser import parse_play_by_play, build_summary_df
@@ -249,6 +249,26 @@ def get_calendar(
 # ==========================================
 # API: МАТЧ — ЕДИНЫЙ БАНДЛ
 # ==========================================
+NOT_UPLOADED_DETAIL = (
+    "Протокол матча ещё не выгружен федерацией. Обычно он появляется "
+    "через некоторое время после окончания игры — попробуйте позже."
+)
+
+
+def _require_online(game_id: str, force_refresh: bool = False) -> dict:
+    """
+    GetOnline для матча или понятная HTTP-ошибка:
+      425 — протокол ещё не выгружен (клиент покажет «Повторить»);
+      502 — сеть / API недоступны.
+    """
+    state, data = fetch_online_state(game_id, force_refresh=force_refresh)
+    if state == 'not_uploaded':
+        raise HTTPException(status_code=425, detail=NOT_UPLOADED_DETAIL)
+    if state == 'error' or not data:
+        raise HTTPException(status_code=502, detail="Не удалось получить данные матча (сеть или API недоступны).")
+    return data
+
+
 def _build_match_bundle(game_id: str, include_markers: bool = False, force_refresh: bool = False):
     """
     Собирает ВСЁ по матчу из ОДНОГО загруженного GetOnline JSON:
@@ -256,9 +276,7 @@ def _build_match_bundle(game_id: str, include_markers: bool = False, force_refre
     """
     if force_refresh:
         invalidate_game(game_id)
-    data = get_online(game_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Матч не найден или API недоступен")
+    data = _require_online(game_id)
 
     summary = get_match_summary(game_id, data=data)
     player_df, team_df = compute_match_tables(game_id, roster_data=data)
@@ -334,9 +352,7 @@ def download_match_csv(game_id: str = Path(...), file_type: str = Path(...)):
     if file_type not in allowed:
         raise HTTPException(status_code=400, detail="Недопустимый тип файла")
 
-    data = get_online(game_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Матч не найден")
+    data = _require_online(game_id)
 
     if file_type in ("players", "teams"):
         player_df, team_df = compute_match_tables(game_id, roster_data=data)

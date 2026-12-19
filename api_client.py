@@ -2,8 +2,15 @@
 Единый HTTP-клиент для org.infobasket.su.
 
 - requests.Session() с keep-alive (одно TLS-рукопожатие вместо десятков)
-- TTL-кэш GetOnline / GetOnlinePlays: LIVE — 20 сек, завершённые — сутки
-- потокобезопасность (threading.Lock)
+- TTL-кэш GetOnline / GetOnlinePlays. Срок жизни зависит от ПОЛНОТЫ протокола:
+    * матч не завершён (LIVE / запланирован)        — 20 сек
+    * завершён, протокол полный                      — сутки
+    * завершён, протокол неполный                    — 60 сек
+  Федерация выгружает протокол после окончания игры, поэтому неполный протокол
+  нельзя «замораживать» на сутки.
+- Протокола ещё нет (API отдаёт строку "BadRequest") — не кэшируется,
+  отдаём состояние 'not_uploaded', чтобы UI показал понятное сообщение.
+- Потокобезопасность (threading.Lock).
 """
 import time
 import threading
@@ -18,8 +25,19 @@ HEADERS = {
 
 # TTL кэша (секунды)
 TTL_LIVE = 20
+TTL_LOG = 20
+TTL_INCOMPLETE = 60
 TTL_FINISHED = 24 * 3600
-TTL_DEFAULT = 60
+
+# PosID участников протокола (StartType == 3, тренеры)
+# 1000 — главный тренер МАТЧА. Именно его подписывает официальный протокол
+# (проверено по сайту belarus.russiabasket.ru: 1093737, 1093894, 1093895).
+# 1001 — ассистент; на официальном протоколе не выводится.
+POS_HEAD_COACH = 1000
+POS_ASSISTANT_COACH = 1001
+
+# Меньше стольких игроков у команды — протокол считаем неполным
+MIN_PLAYERS_PER_TEAM = 5
 
 _session = requests.Session()
 _session.headers.update(HEADERS)
@@ -40,7 +58,7 @@ def _cache_get(key):
 
 def _cache_set(key, payload, ttl):
     with _cache_lock:
-        # Простая уборка протухших записей, чтобы кэш не рос бесконечно
+        # Уборка протухших записей, чтобы кэш не рос бесконечно
         if len(_cache) > 400:
             now = time.monotonic()
             for k in [k for k, (exp, _) in _cache.items() if exp <= now]:
@@ -62,30 +80,86 @@ def get_json(path, params=None, timeout=20):
         return None
 
 
-def get_online(game_id, force_refresh=False):
+# ==========================================
+# ПОЛНОТА ПРОТОКОЛА И TTL
+# ==========================================
+def protocol_status(data):
+    """
+    Что уже выгружено федерацией в протокол матча.
+
+    Returns:
+        dict: players {1: n, 2: n}, heads {1: bool, 2: bool}, complete (bool)
+    """
+    players = {1: 0, 2: 0}
+    heads = {1: False, 2: False}
+    for s in data.get('OnlineStarts') or []:
+        tn = s.get('TeamNumber')
+        if tn not in players:
+            continue
+        st = s.get('StartType')
+        if st == 1:
+            players[tn] += 1
+        elif st == 3 and s.get('PosID') == POS_HEAD_COACH:
+            heads[tn] = True
+    complete = all(players[t] >= MIN_PLAYERS_PER_TEAM for t in (1, 2)) and heads[1] and heads[2]
+    return {'players': players, 'heads': heads, 'complete': complete}
+
+
+def online_ttl(data):
+    """Срок кэша для ответа GetOnline по его состоянию."""
+    status = data.get('GameStatus', 0)
+    if status != 1:
+        return TTL_LIVE  # LIVE или ещё не начат
+    if protocol_status(data)['complete']:
+        return TTL_FINISHED
+    return TTL_INCOMPLETE  # завершён, но протокол ещё дозагружается
+
+
+# ==========================================
+# GetOnline
+# ==========================================
+def fetch_online_state(game_id, force_refresh=False):
     """
     GetOnline/{game_id} с TTL-кэшем.
-    Завершённый матч (GameStatus == 1) кэшируется на сутки, LIVE — на 20 сек.
+
+    Returns:
+        (state, data):
+            'ok'           — данные получены (data — dict);
+            'not_uploaded' — федерация ещё не выгрузила протокол (API вернул "BadRequest");
+            'error'        — сеть / HTTP / не-JSON (data = None).
     """
     key = f"online:{game_id}"
     if not force_refresh:
         cached = _cache_get(key)
         if cached is not None:
-            return cached
+            return 'ok', cached
 
-    data = get_json(f"Widget/GetOnline/{game_id}", {'format': 'json', 'lang': 'ru'})
-    if isinstance(data, dict):
-        status = data.get('GameStatus', 0)
-        ttl = TTL_FINISHED if status == 1 else TTL_LIVE
-        _cache_set(key, data, ttl)
-    return data if isinstance(data, dict) else None
+    try:
+        r = _session.get(f"{BASE_URL}/Widget/GetOnline/{game_id}",
+                         params={'format': 'json', 'lang': 'ru'}, timeout=20)
+        r.raise_for_status()
+        data = r.json()
+    except Exception:
+        return 'error', None
+
+    if not isinstance(data, dict):
+        return 'not_uploaded', None
+
+    _cache_set(key, data, online_ttl(data))
+    return 'ok', data
 
 
+def get_online(game_id, force_refresh=False):
+    """GetOnline/{game_id} (dict) или None, если данных нет."""
+    state, data = fetch_online_state(game_id, force_refresh)
+    return data if state == 'ok' else None
+
+
+# ==========================================
+# ЛОГ СОБЫТИЙ (Api/GetOnlinePlays)
+# ==========================================
 def get_play_log_raw(game_id, force_refresh=False):
-    """
-    Сырой текстовый лог Api/GetOnlinePlays/{game_id} с TTL-кэшем.
-    Возвращает строку (возможно пустую).
-    """
+    """Сырой текстовый лог Api/GetOnlinePlays/{game_id} с TTL-кэшем (возможно пустой)."""
     key = f"log:{game_id}"
     if not force_refresh:
         cached = _cache_get(key)
@@ -100,7 +174,7 @@ def get_play_log_raw(game_id, force_refresh=False):
     except Exception:
         raw = ""
 
-    _cache_set(key, raw, TTL_LIVE)
+    _cache_set(key, raw, TTL_LOG)
     return raw
 
 
@@ -151,56 +225,33 @@ def invalidate_game(game_id):
 
 
 # ==========================================
-# УЧАСТНИКИ МАТЧА: роли и тренеры
+# УЧАСТНИКИ ПРОТОКОЛА: ТРЕНЕРЫ И РОЛИ
 # ==========================================
-# PosID в OnlineStarts для тренеров (StartType == 3)
-POS_HEAD_COACH = 1000
-POS_ASSISTANT_COACH = 1001
+def match_head_coach(data, team_number):
+    """
+    Главный тренер ЭТОГО матча для команды (TeamNumber 1 или 2) — запись OnlineStarts
+    со StartType 3 и PosID 1000. None, если в протоколе тренер не назначен.
+
+    Не используем GameTeams[].Coach: это сезонный тренер команды, он часто
+    не совпадает с тем, кто подписан на протоколе конкретного матча.
+    """
+    for s in data.get('OnlineStarts') or []:
+        if (s.get('StartType') == 3
+                and s.get('TeamNumber') == team_number
+                and s.get('PosID') == POS_HEAD_COACH):
+            return s
+    return None
 
 
 def start_role(start):
     """
-    Роль участника протокола по записи OnlineStarts.
-    StartType 1 — игрок; StartType 3 — тренер (главный или ассистент по PosID).
+    Роль участника по записи OnlineStarts.
+    StartType 1 — игрок; StartType 3 — тренер: 1000 → «Тренер» (главный),
+    1001 → «Ассистент тренера».
     """
     st = start.get('StartType')
     if st == 1:
         return 'Игрок'
     if st == 3:
-        pos = start.get('PosID')
-        if pos == POS_HEAD_COACH:
-            return 'Главный тренер'
-        if pos == POS_ASSISTANT_COACH:
-            return 'Ассистент тренера'
-        return 'Тренер'
-    return 'Тренер'
-
-
-def _display_no(start):
-    try:
-        return int(start.get('DisplayNumber') or 0)
-    except (ValueError, TypeError):
-        return 0
-
-
-def coaches_by_team(roster_data):
-    """
-    Тренеры каждой команды из OnlineStarts: {TeamNumber: [start, ...]}.
-    Главный тренер (PosID 1000) — первым, остальные по порядковому номеру.
-
-    ВАЖНО: GameTeams[].Coach из API НЕ используется как источник главного тренера —
-    там часто возвращается ассистент (PosID 1001).
-    """
-    result = {}
-    for s in roster_data.get('OnlineStarts', []) or []:
-        if s.get('StartType') != 3 or not s.get('StartID'):
-            continue
-        result.setdefault(s.get('TeamNumber'), []).append(s)
-
-    for tn, lst in result.items():
-        lst.sort(key=lambda s: (
-            0 if s.get('PosID') == POS_HEAD_COACH else 1,
-            _display_no(s),
-            s.get('StartID') or 0,
-        ))
-    return result
+        return 'Тренер' if start.get('PosID') == POS_HEAD_COACH else 'Ассистент тренера'
+    return 'Персонал'
